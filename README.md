@@ -11,9 +11,12 @@ the "changed" side relative to Prod:
 
 Both reports show only a one-line summary per query at first. Click a query
 row (HTML) or use the row-group +/- in the left margin (Excel) to expand its
-Added / Updated / Deleted detail underneath. In the Updated table, changed
-cells show the old value struck through next to the new value, in the same
-cell.
+Added / Updated / Deleted detail underneath (in HTML, only one query's
+detail is open at a time). In the Updated table, changed cells show the old
+value struck through next to the new value, in the same cell. Both reports
+also support a manual validation sign-off workflow -- check off each row as
+you review it and watch sections, queries, and an overall banner turn green
+as everything is confirmed (see "Manual validation sign-off" below).
 
 Two comparison modes, chosen per query:
 
@@ -236,6 +239,45 @@ would currently be marked Expected too. `expectations.json`'s `type:
 "update"` entries are more precise here (they check a specific column's
 before/after value) if you need that level of rigor for a particular query.
 
+## Manual validation sign-off (optional)
+
+On top of the automatic Expected/Unexpected tagging above, you can manually
+review each Added/Updated/Deleted row yourself and mark it validated --
+useful when you want a human checkpoint before calling a deployment good,
+regardless of whether `expectations.json`/changed-rows checking is set up.
+
+- **In the HTML report**: every row gets a "Reviewed" checkbox. Checking it
+  turns that row green; once every row in a section (Added/Updated/Deleted)
+  is checked, the section heading turns green; once every section for a
+  query is checked, that query's summary row turns green; once everything
+  in the whole report is checked, the banner at the top turns green too.
+  Click **Save validation** to download a `validated.json` of everything
+  currently checked. Click **Load validation** to re-check rows from a
+  previously saved `validated.json` (e.g. after re-running the script and
+  regenerating the report -- matching is by row identity, not row position).
+- **In the Excel report**: every row gets a **Validated?** dropdown
+  (Pending/Validated) instead of a checkbox. The section headings, each
+  query's **Reviewed** column, and the banner at the top of the sheet are
+  all live formulas (`COUNTIF` over the dropdown cells) with conditional
+  formatting -- they turn green automatically as you set dropdowns to
+  Validated, recalculating in Excel itself with no macro involved.
+- **`--validated-file`** (default: `validated.json` if it exists in the
+  working directory) pre-marks rows as validated in a *new* run, using a
+  `validated.json` you previously saved from the HTML report (or hand-wrote
+  in the same `{"validated_ids": [...]}` format). This is how sign-off
+  persists across re-runs: validate once in the HTML report, save it, pass
+  it back in next time.
+
+```bash
+python compare_sql.py --config config.json --validated-file validated.json
+```
+
+Row identity for matching is `<query>::<added|updated|deleted>::<key/id
+columns and values>` -- stable across re-runs as long as the row's key (or,
+in multiset mode, its own column values) doesn't change. If a query's
+result columns change entirely, previously validated rows for it won't
+match and will show as Pending again.
+
 ## Running
 
 ```bash
@@ -265,6 +307,9 @@ python compare_sql.py --config config.json --changed-rows-file changed_rows.sql 
 # Single-query run with an explicit changed-rows column mapping
 python compare_sql.py --config config.json --file queries/orders.sql --key OrderId \
     --changed-rows-map OrderId=SourceOrderId
+
+# Re-run with previously saved manual sign-off pre-applied
+python compare_sql.py --config config.json --validated-file validated.json
 ```
 
 `--format` accepts `excel`, `html`, or `both` (default `both`).
@@ -275,12 +320,21 @@ Reports are written to `reports/comparison_report_<timestamp>.xlsx` and
 
 ### HTML report
 
+- An overall status banner sits at the top ("all N difference(s) manually
+  validated" / "N / M validated -- pending review"), followed by **Save
+  validation** / **Load validation** buttons (see Manual validation above).
 - A summary table (one row per query: status, mode, key columns, row
-  counts, Added/Updated/Deleted counts) is the only thing visible on load.
-- Click a query's row to expand its detail block below the table.
+  counts, Added/Updated/Deleted counts, Validation status, Reviewed
+  progress) is the only thing visible below that on load. A fully-reviewed
+  query's row is tinted green in the Reviewed column.
+- Click a query's row to expand its detail block below the table (only one
+  query's detail block is open at a time -- opening another closes the
+  previous one).
 - Inside each detail block, **Added**, **Updated**, and **Deleted** are
   separate collapsible sections (native disclosure widgets — click the
-  heading to collapse/expand each one independently).
+  heading to collapse/expand each one independently). A section's heading
+  turns green with a checkmark once every row inside it is checked
+  Reviewed.
 - The **Updated** section (keyed queries only) is a single table with every
   column. Unchanged cells show the value as-is; changed cells show the old
   value struck through in red next to the new value in green, in the same
@@ -289,14 +343,21 @@ Reports are written to `reports/comparison_report_<timestamp>.xlsx` and
 
 ### Excel report
 
-Everything lives on one sheet ("Report"). Each query gets a single summary
-row (always visible), immediately followed by its Added/Updated/Deleted
-detail rows as a native Excel row group — collapsed by default, expandable
-via the +/- controls in the row-header gutter on the left, with a second
-level of nesting so Added/Updated/Deleted can each be expanded independently
-once the query group itself is open. The Updated table uses Excel rich text
-so a changed cell shows the struck-through old value and the colored new
-value together in one cell, matching the HTML report.
+Everything lives on one sheet ("Report"). A live banner near the top (row 2)
+shows overall manual-validation status via formula, recalculating as you
+edit dropdowns. Each query gets a single summary row (always visible, with
+a **Reviewed** column showing a live "X / Y" formula), immediately followed
+by its Added/Updated/Deleted detail rows as a native Excel row group —
+collapsed by default, expandable via the +/- controls in the row-header
+gutter on the left, with a second level of nesting so Added/Updated/Deleted
+can each be expanded independently once the query group itself is open. The
+Updated table uses Excel rich text so a changed cell shows the
+struck-through old value and the colored new value together in one cell,
+matching the HTML report. Every Added/Updated/Deleted row also gets a
+**Validated?** dropdown (Pending/Validated, see Manual validation above);
+section headings, the per-query Reviewed cell, and the top banner all turn
+green via conditional formatting once every dropdown in their scope is set
+to Validated.
 
 The script exits with code `2` if any query mismatched or errored, `0` if
 everything matched — useful for CI/scheduled runs.
