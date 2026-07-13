@@ -31,6 +31,15 @@ Two comparison modes, chosen per query:
     changed value in a row shows up as one Deleted row + one Added row,
     since there's no key to say the two rows are "the same" record.
 
+Optionally, an expectations file (--expectations-file, default
+expectations.json) lists the changes a requirement says SHOULD exist per
+query -- e.g. "CustomerId 5's Amount changes from 20 to 99". Every Added,
+Updated, and Deleted item found is then cross-checked against that list and
+tagged Expected (with the requirement's reason) or Unexpected (needs
+review), and any expected change that was never observed is called out
+separately as a "missing expected change" -- useful for confirming a
+deployed change actually took effect. See expectations.example.json.
+
 Usage:
     # Run every .sql file in ./queries against Prod/PPE (multiset mode
     # unless a query is listed in keys.json)
@@ -263,15 +272,19 @@ def _compare_keyed(df_prod: pd.DataFrame, df_ppe: pd.DataFrame, key_columns: lis
         p_idxs = prod_groups[k]
         e_idxs = ppe_groups[k]
         if len(p_idxs) == 1 and len(e_idxs) == 1:
-            row_p = df_prod.iloc[p_idxs[0]]
-            row_e = df_ppe.iloc[e_idxs[0]]
-            changed_cols = [c for c in non_key_cols if not _values_equal(row_p[c], row_e[c])]
+            # Column-wise .iat access (not a single-row .iloc Series) so each
+            # value keeps its own column's dtype -- a mixed-dtype row read as
+            # one Series gets upcast (e.g. an int key becomes 1.0).
+            p_idx, e_idx = p_idxs[0], e_idxs[0]
+            pv = lambda c: df_prod[c].iat[p_idx]
+            ev = lambda c: df_ppe[c].iat[e_idx]
+            changed_cols = [c for c in non_key_cols if not _values_equal(pv(c), ev(c))]
             if changed_cols:
                 rec = {}
                 for c in key_columns:
-                    rec[c] = {"prod": row_p[c], "ppe": row_e[c], "changed": False}
+                    rec[c] = {"prod": pv(c), "ppe": ev(c), "changed": False}
                 for c in non_key_cols:
-                    rec[c] = {"prod": row_p[c], "ppe": row_e[c], "changed": c in changed_cols}
+                    rec[c] = {"prod": pv(c), "ppe": ev(c), "changed": c in changed_cols}
                 updated_rows.append(rec)
         else:
             # Key isn't actually unique on one or both sides -- fall back to
@@ -316,16 +329,33 @@ def _compare_keyed(df_prod: pd.DataFrame, df_ppe: pd.DataFrame, key_columns: lis
 # Key configuration (keys file + CLI override)
 # --------------------------------------------------------------------------
 
-def load_keys_config(path: Path) -> dict[str, list[str]]:
+def load_keys_config(path: Path) -> dict[str, dict]:
     """Load a JSON file mapping query name (the .sql filename without
-    extension) to key column(s). Values may be a list or a comma-separated
-    string, e.g. {"daily_totals": ["OrderDate", "Region"], "customers": "CustomerId"}."""
-    raw = json.loads(path.read_text())
-    normalized: dict[str, list[str]] = {}
-    for name, cols in raw.items():
-        if isinstance(cols, str):
-            cols = [c.strip() for c in cols.split(",") if c.strip()]
-        normalized[name] = [str(c).strip() for c in cols]
+    extension) to its key column(s), and optionally a mapping from that
+    query's columns to a changed-rows table's columns (see
+    --changed-rows-file). Each entry can be:
+      - a list or comma-separated string of key column(s) (simple form), e.g.
+        {"customers": "CustomerId"}
+      - an object for keyed comparison plus a changed-rows key mapping:
+        {"orders_by_day": {"key": ["OrderId"], "changed_rows_map": {"OrderId": "SourceOrderId"}}}
+        "key" may be omitted for a multiset-mode query that still wants its
+        Added/Deleted rows cross-checked against the changed-rows table.
+    Returns {query_name: {"key": list[str] | None, "changed_rows_map": dict[str, str] | None}}."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    normalized: dict[str, dict] = {}
+    for name, value in raw.items():
+        if isinstance(value, dict):
+            key = value.get("key")
+            if isinstance(key, str):
+                key = [c.strip() for c in key.split(",") if c.strip()]
+            elif key is not None:
+                key = [str(c).strip() for c in key]
+            normalized[name] = {"key": key, "changed_rows_map": value.get("changed_rows_map")}
+        else:
+            cols = value
+            if isinstance(cols, str):
+                cols = [c.strip() for c in cols.split(",") if c.strip()]
+            normalized[name] = {"key": [str(c).strip() for c in cols], "changed_rows_map": None}
     return normalized
 
 
@@ -338,6 +368,296 @@ def parse_key_arg(values: list[str] | None) -> list[str] | None:
     for v in values:
         cols.extend(c.strip() for c in v.split(",") if c.strip())
     return cols or None
+
+
+def parse_changed_rows_map_arg(values: list[str] | None) -> dict[str, str] | None:
+    """Parse --changed-rows-map values like 'CustomerId=CustomerId,OrderId=SourceOrderId'
+    (repeatable, comma-separated) into {local_column: changed_rows_column}."""
+    if not values:
+        return None
+    mapping: dict[str, str] = {}
+    for v in values:
+        for pair in v.split(","):
+            pair = pair.strip()
+            if not pair:
+                continue
+            if "=" not in pair:
+                raise ValueError(f"Invalid --changed-rows-map entry '{pair}', expected LocalColumn=ChangedRowsColumn")
+            local, remote = pair.split("=", 1)
+            mapping[local.strip()] = remote.strip()
+    return mapping or None
+
+
+# --------------------------------------------------------------------------
+# Expectations: validate that observed Added/Updated/Deleted differences
+# match a requirement's list of intended changes.
+# --------------------------------------------------------------------------
+
+def load_expectations(path: Path) -> dict[str, list[dict]]:
+    """Load a JSON file mapping query name -> list of expected changes.
+    Each expectation is one of:
+      {"type": "update", "key": {"CustomerId": 5}, "column": "Amount",
+       "from": 20, "to": 99, "reason": "JIRA-123"}
+      {"type": "add", "match": {"Region": "APAC"}, "reason": "JIRA-124"}
+      {"type": "delete", "match": {"Status": "Deprecated"}, "reason": "JIRA-125"}
+    See expectations.example.json."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    normalized: dict[str, list[dict]] = {}
+    for name, items in raw.items():
+        cleaned = []
+        for item in items:
+            if item.get("type") not in ("update", "add", "delete"):
+                raise ValueError(
+                    f"Expectation for '{name}' has missing/invalid 'type' (must be update/add/delete): {item}"
+                )
+            cleaned.append(item)
+        normalized[name] = cleaned
+    return normalized
+
+
+def _loose_equal(a, b) -> bool:
+    """Value equality tolerant of int/float/Decimal/str type differences
+    that commonly arise between JSON-authored expectations and SQL results."""
+    a_na = a is None or (isinstance(a, float) and pd.isna(a))
+    b_na = b is None or (isinstance(b, float) and pd.isna(b))
+    if a_na and b_na:
+        return True
+    if a_na != b_na:
+        return False
+    try:
+        if float(a) == float(b):
+            return True
+    except (TypeError, ValueError):
+        pass
+    return str(a) == str(b)
+
+
+def _matches_criteria(row: dict, criteria: dict) -> bool:
+    return all(_loose_equal(row.get(col), val) for col, val in criteria.items())
+
+
+def _ensure_validation_columns(result: dict) -> None:
+    """Add "_validation"/"_reason" (Added/Deleted) and "validation"/"reason"
+    (Updated changed-cells), defaulted to Unexpected, if not already present.
+    Safe to call from either validation source (changed-rows table or
+    expectations.json) in any order -- never overwrites an existing tag, so
+    whichever source runs first doesn't get clobbered by the second."""
+    for df_name in ("added_rows", "deleted_rows"):
+        df = result[df_name]
+        if "_validation" not in df.columns:
+            df = df.copy()
+            df["_validation"] = "Unexpected"
+            df["_reason"] = ""
+            result[df_name] = df
+    for rec in result["updated_rows"]:
+        for info in rec.values():
+            if info.get("changed") and "validation" not in info:
+                info["validation"] = "Unexpected"
+                info["reason"] = ""
+
+
+def _finalize_validation(result: dict) -> None:
+    """Compute the aggregate unexpected/missing counts and validation_status
+    after all validation sources (changed-rows table, expectations.json)
+    have had a chance to tag the diff. Call once, after both."""
+    checked = result.get("expectations_checked", False) or result.get("changed_rows_checked", False)
+    result["validation_checked"] = checked
+    result.setdefault("missing_expectations", [])
+    result.setdefault("missing_expected_count", 0)
+    if not checked:
+        result["unexpected_count"] = 0
+        result["validation_status"] = "Not checked"
+        return
+
+    added_df = result["added_rows"]
+    deleted_df = result["deleted_rows"]
+    unexpected_added = (int(added_df.loc[added_df["_validation"] == "Unexpected", "_occurrences"].sum())
+                         if "_validation" in added_df.columns and not added_df.empty else 0)
+    unexpected_deleted = (int(deleted_df.loc[deleted_df["_validation"] == "Unexpected", "_occurrences"].sum())
+                           if "_validation" in deleted_df.columns and not deleted_df.empty else 0)
+    unexpected_updated = sum(
+        1 for rec in result["updated_rows"] for info in rec.values()
+        if info.get("changed") and info.get("validation") == "Unexpected"
+    )
+    result["unexpected_count"] = unexpected_added + unexpected_deleted + unexpected_updated
+    missing_n = result["missing_expected_count"]
+
+    if result["unexpected_count"] == 0 and missing_n == 0:
+        result["validation_status"] = "All validated"
+    else:
+        parts = []
+        if result["unexpected_count"]:
+            parts.append(f"{result['unexpected_count']} unexpected")
+        if missing_n:
+            parts.append(f"{missing_n} missing")
+        result["validation_status"] = ", ".join(parts)
+
+
+def _local_columns_for_mapping(result: dict) -> list[str]:
+    """Best-guess set of this query's own columns to try auto-mapping
+    against a changed-rows table when no explicit mapping is given: the key
+    columns in keyed mode, otherwise whatever columns its Added/Deleted
+    tables have (multiset mode has no key)."""
+    if result.get("key_columns"):
+        return result["key_columns"]
+    for name in ("added_rows", "deleted_rows"):
+        df = result.get(name)
+        if df is not None and len(df.columns):
+            return [c for c in df.columns if c not in ("_occurrences", "_validation", "_reason")]
+    return []
+
+
+def _auto_map_columns(local_cols: list[str], remote_cols: list[str]) -> dict[str, str]:
+    """Fallback mapping when no explicit changed_rows_map is configured:
+    local columns that share the exact same name in the changed-rows table
+    are auto-matched; anything else is left unmapped."""
+    remote_set = set(remote_cols)
+    return {c: c for c in local_cols if c in remote_set}
+
+
+def apply_changed_rows_validation(result: dict, changed_rows_df: pd.DataFrame | None,
+                                   key_map: dict[str, str] | None, reason_column: str | None,
+                                   matched_tracker: set | None) -> None:
+    """Cross-reference this query's Added/Updated/Deleted diff against a
+    "changed rows" table -- the canonical list of rows a requirement says
+    were actually touched. Tags each diff item Expected (row's mapped key
+    values are present in changed_rows_df) or leaves it Unexpected.
+    `matched_tracker`, shared across every query in the run, accumulates the
+    index of every changed_rows_df row matched by ANY query, so the caller
+    can report claimed changes that were never observed anywhere."""
+    result["changed_rows_checked"] = False
+    if changed_rows_df is None or changed_rows_df.empty:
+        return
+
+    effective_map = key_map or _auto_map_columns(_local_columns_for_mapping(result), list(changed_rows_df.columns))
+    if not effective_map:
+        return  # nothing we can cross-reference this query's diff against
+
+    result["changed_rows_checked"] = True
+    _ensure_validation_columns(result)
+
+    def find_matches(local_row: dict):
+        criteria = {remote_col: local_row.get(local_col) for local_col, remote_col in effective_map.items()}
+        mask = changed_rows_df.apply(lambda r: _matches_criteria(r.to_dict(), criteria), axis=1)
+        return changed_rows_df.index[mask]
+
+    def reason_for(idxs) -> str:
+        if reason_column and reason_column in changed_rows_df.columns and len(idxs):
+            return _fmt_value(changed_rows_df.loc[idxs[0], reason_column])
+        return "Matches a row in the changed-rows table"
+
+    for df_name in ("added_rows", "deleted_rows"):
+        df = result[df_name]
+        if df.empty:
+            continue
+        for i in df.index:
+            idxs = find_matches(df.loc[i].to_dict())
+            if len(idxs):
+                if matched_tracker is not None:
+                    matched_tracker.update(idxs.tolist())
+                if df.at[i, "_validation"] != "Expected":
+                    df.at[i, "_validation"] = "Expected"
+                    df.at[i, "_reason"] = reason_for(idxs)
+
+    for rec in result["updated_rows"]:
+        key_row = {c: rec[c]["prod"] for c in effective_map if c in rec}
+        if not key_row:
+            continue
+        idxs = find_matches(key_row)
+        if len(idxs):
+            if matched_tracker is not None:
+                matched_tracker.update(idxs.tolist())
+            r = reason_for(idxs)
+            for info in rec.values():
+                if info.get("changed") and info.get("validation") != "Expected":
+                    info["validation"] = "Expected"
+                    info["reason"] = r
+
+
+def apply_expectations(result: dict, expectations: list[dict] | None) -> None:
+    """Cross-reference a query's Added/Updated/Deleted diff (already computed
+    by compare_dataframes) against a manually-authored `expectations` list.
+    Additive with apply_changed_rows_validation: only upgrades a diff item
+    from Unexpected to Expected, never the reverse -- so it's safe to use
+    either or both sources together, in either order. Adds
+    result["missing_expectations"] for expected changes never observed."""
+    result["expectations_checked"] = bool(expectations)
+    if not expectations:
+        return
+
+    _ensure_validation_columns(result)
+    added_df = result["added_rows"]
+    deleted_df = result["deleted_rows"]
+
+    missing = []
+
+    for exp in expectations:
+        etype = exp["type"]
+        reason = exp.get("reason", "")
+
+        if etype == "update":
+            if result["mode"] != "keyed":
+                missing.append({**exp, "why": "not_applicable",
+                                 "detail": "Query has no key configured; update expectations can't be checked "
+                                           "without one (add a key via keys.json or --key)."})
+                continue
+            key_cols = result["key_columns"]
+            col = exp.get("column")
+            matched_any = False
+            for rec in result["updated_rows"]:
+                if not _matches_criteria({k: rec[k]["prod"] for k in key_cols}, exp.get("key", {})):
+                    continue
+                matched_any = True
+                info = rec.get(col)
+                if info is None:
+                    missing.append({**exp, "why": "not_found",
+                                     "detail": f"Column '{col}' not present in this query's results."})
+                elif not info["changed"]:
+                    missing.append({**exp, "why": "not_changed",
+                                     "detail": f"Key matched but '{col}' did not change "
+                                               f"(value: {_fmt_value(info['prod'])})."})
+                elif _loose_equal(info["prod"], exp.get("from")) and _loose_equal(info["ppe"], exp.get("to")):
+                    info["validation"] = "Expected"
+                    info["reason"] = reason
+                else:
+                    missing.append({**exp, "why": "value_mismatch",
+                                     "detail": f"'{col}' changed from {_fmt_value(info['prod'])} to "
+                                               f"{_fmt_value(info['ppe'])}, not {exp.get('from')!r} to "
+                                               f"{exp.get('to')!r} as expected."})
+            if not matched_any:
+                key_criteria = exp.get("key", {})
+                if not deleted_df.empty and deleted_df.apply(lambda row: _matches_criteria(row.to_dict(), key_criteria), axis=1).any():
+                    missing.append({**exp, "why": "row_deleted",
+                                     "detail": "Key found among Deleted rows instead of Updated -- the whole row "
+                                               "was removed, not just this column."})
+                elif not added_df.empty and added_df.apply(lambda row: _matches_criteria(row.to_dict(), key_criteria), axis=1).any():
+                    missing.append({**exp, "why": "row_added",
+                                     "detail": "Key found among Added rows instead of Updated -- looks like a new "
+                                               "row, not a column update."})
+                else:
+                    missing.append({**exp, "why": "not_found",
+                                     "detail": "No row with this key changed at all -- the value may already "
+                                               "match, or the key doesn't exist in either environment."})
+
+        elif etype in ("add", "delete"):
+            df = added_df if etype == "add" else deleted_df
+            match_criteria = exp.get("match", {})
+            if df.empty:
+                missing.append({**exp, "why": "not_found", "detail": f"No {etype}ed rows at all for this query."})
+                continue
+            mask = df.apply(lambda row: _matches_criteria(row.to_dict(), match_criteria), axis=1)
+            if mask.any():
+                df.loc[mask, "_validation"] = "Expected"
+                df.loc[mask, "_reason"] = reason
+            else:
+                missing.append({**exp, "why": "not_found", "detail": f"No {etype}ed row matches {match_criteria}."})
+        else:
+            missing.append({**exp, "why": "invalid_type", "detail": f"Unknown expectation type '{etype}'."})
+
+    result["added_rows"] = added_df
+    result["deleted_rows"] = deleted_df
+    result["missing_expectations"] = missing
+    result["missing_expected_count"] = len(missing)
 
 
 # --------------------------------------------------------------------------
@@ -358,9 +678,12 @@ def discover_query_files(queries_dir: Path, single_file: str | None) -> list[Pat
     return sorted(queries_dir.glob("*.sql"))
 
 
-def process_query_file(path: Path, prod_conn_str: str, ppe_conn_str: str, key_columns: list[str] | None = None) -> dict:
+def process_query_file(path: Path, prod_conn_str: str, ppe_conn_str: str, key_columns: list[str] | None = None,
+                        expectations: list[dict] | None = None, changed_rows_df: pd.DataFrame | None = None,
+                        changed_rows_map: dict[str, str] | None = None, changed_rows_reason_column: str | None = None,
+                        changed_rows_tracker: set | None = None) -> dict:
     name = path.stem
-    sql_text = path.read_text()
+    sql_text = path.read_text(encoding="utf-8")
     entry = {"name": name, "file": str(path), "sql": sql_text, "key_columns": key_columns}
 
     try:
@@ -385,6 +708,9 @@ def process_query_file(path: Path, prod_conn_str: str, ppe_conn_str: str, key_co
         return entry
 
     entry.update(comparison)
+    apply_changed_rows_validation(entry, changed_rows_df, changed_rows_map, changed_rows_reason_column, changed_rows_tracker)
+    apply_expectations(entry, expectations)
+    _finalize_validation(entry)
     return entry
 
 
@@ -394,10 +720,12 @@ def process_query_file(path: Path, prod_conn_str: str, ppe_conn_str: str, key_co
 # +/- in the row-header gutter is clicked to expand it.
 # --------------------------------------------------------------------------
 
-def generate_excel_report(results: list[dict], output_path: Path, prod_label: str, ppe_label: str):
+def generate_excel_report(results: list[dict], output_path: Path, prod_label: str, ppe_label: str,
+                           changed_rows_summary: dict | None = None):
     from openpyxl import Workbook
     from openpyxl.cell.rich_text import CellRichText, TextBlock
     from openpyxl.cell.text import InlineFont
+    from openpyxl.comments import Comment
     from openpyxl.styles import Font, PatternFill
     from openpyxl.utils.dataframe import dataframe_to_rows
 
@@ -406,7 +734,9 @@ def generate_excel_report(results: list[dict], output_path: Path, prod_label: st
     mismatch_fill = PatternFill(start_color="FFC7CE", end_color="FFC7CE", fill_type="solid")
     match_fill = PatternFill(start_color="C6EFCE", end_color="C6EFCE", fill_type="solid")
     error_fill = PatternFill(start_color="FFEB9C", end_color="FFEB9C", fill_type="solid")
-    changed_cell_fill = PatternFill(start_color="FFF6D8", end_color="FFF6D8", fill_type="solid")
+    changed_cell_fill = PatternFill(start_color="FFF6D8", end_color="FFF6D8", fill_type="solid")  # not checked
+    expected_cell_fill = PatternFill(start_color="C6EFCE", end_color="C6EFCE", fill_type="solid")  # validated
+    unexpected_cell_fill = PatternFill(start_color="FFC7CE", end_color="FFC7CE", fill_type="solid")  # needs review
     old_font = InlineFont(strike=True, color="B30000")
     new_font = InlineFont(b=True, color="1A7A1A")
 
@@ -436,7 +766,7 @@ def generate_excel_report(results: list[dict], output_path: Path, prod_label: st
     ws.append([])
 
     summary_headers = ["Query", "Status", "Mode", "Key Columns", f"{prod_label} Rows", f"{ppe_label} Rows",
-                        "Added", "Updated", "Deleted", "Differences", "Error"]
+                        "Added", "Updated", "Deleted", "Differences", "Validation", "Error"]
     ws.append(summary_headers)
     for cell in ws[ws.max_row]:
         cell.fill = header_fill
@@ -477,7 +807,16 @@ def generate_excel_report(results: list[dict], output_path: Path, prod_label: st
                 c = ws.cell(row=r, column=ci)
                 if info["changed"]:
                     c.value = diff_rich_text(info["prod"], info["ppe"])
-                    c.fill = changed_cell_fill
+                    validation = info.get("validation")
+                    if validation == "Expected":
+                        c.fill = expected_cell_fill
+                        c.comment = Comment(f"Expected: {info.get('reason') or '(no reason given)'}", "compare_sql.py")
+                    elif validation == "Unexpected":
+                        c.fill = unexpected_cell_fill
+                        c.comment = Comment("Unexpected -- not found in the changed-rows table or expectations. "
+                                            "Needs review.", "compare_sql.py")
+                    else:
+                        c.fill = changed_cell_fill
                 else:
                     c.value = _fmt_value(info["prod"])
 
@@ -486,9 +825,21 @@ def generate_excel_report(results: list[dict], output_path: Path, prod_label: st
         set_outline(ws.max_row, level)
         ws.cell(row=ws.max_row, column=1).font = Font(bold=True)
 
+    if changed_rows_summary:
+        cr = changed_rows_summary
+        ws.append([f"Changed-rows coverage ({cr['source']}, {cr['env']}): {cr['matched']} of {cr['total']} "
+                   "claimed change(s) observed in at least one query's diff below"])
+        ws.cell(row=ws.max_row, column=1).font = Font(bold=True)
+        if not cr["unmatched_df"].empty:
+            write_subsection_title(
+                f"Claimed changes never observed in any query's diff ({len(cr['unmatched_df'])}) "
+                "-- may mean the deployment didn't take effect, or none of these queries cover that data", 0)
+            write_plain_table(cr["unmatched_df"], 0)
+        ws.append([])
+
     for r in results:
         if r.get("status") == "ERROR":
-            ws.append([r["name"], "ERROR", "", "", "", "", "", "", "", "", r.get("error", "")])
+            ws.append([r["name"], "ERROR", "", "", "", "", "", "", "", "", "", r.get("error", "")])
             fill = error_fill
             for cell in ws[ws.max_row]:
                 cell.fill = fill
@@ -498,7 +849,7 @@ def generate_excel_report(results: list[dict], output_path: Path, prod_label: st
         ws.append([
             r["name"], r["status"], r["mode"], ", ".join(r.get("key_columns") or []) or "(none)",
             r["prod_row_count"], r["ppe_row_count"], r["added_count"], r["updated_count"], r["deleted_count"],
-            r["diff_count"], "",
+            r["diff_count"], r["validation_status"], "",
         ])
         fill = match_fill if r["status"] == "MATCH" else mismatch_fill
         for cell in ws[ws.max_row]:
@@ -527,6 +878,16 @@ def generate_excel_report(results: list[dict], output_path: Path, prod_label: st
         if r["mode"] == "keyed" and not r["duplicate_keys"].empty:
             write_subsection_title("Non-unique keys (row counts per side; extra rows folded into Added/Deleted above)", 1)
             write_plain_table(r["duplicate_keys"], 2)
+
+        if r.get("missing_expectations"):
+            write_subsection_title(
+                f"Missing expected changes ({len(r['missing_expectations'])}) -- listed in the requirement "
+                "but not observed in this diff", 1)
+            missing_df = pd.DataFrame(
+                [{"type": m["type"], "reason": m.get("reason", ""), "why": m["why"], "detail": m["detail"]}
+                 for m in r["missing_expectations"]]
+            )
+            write_plain_table(missing_df, 2)
 
         ws.append([])
 
@@ -567,8 +928,19 @@ def _updated_table_html(updated_rows, key_columns, non_key_cols) -> str:
         for col in display_cols:
             info = rec[col]
             if info["changed"]:
+                validation = info.get("validation")
+                if validation == "Expected":
+                    cls = "changed-cell-expected"
+                    title = html.escape(info.get("reason") or "Expected")
+                elif validation == "Unexpected":
+                    cls = "changed-cell-unexpected"
+                    title = "Unexpected -- not found in the changed-rows table or expectations. Needs review."
+                else:
+                    cls = "changed-cell"
+                    title = ""
+                title_attr = f" title='{title}'" if title else ""
                 parts.append(
-                    f"<td class='changed-cell'><span class='old-val'>{_html_fmt(info['prod'])}</span>"
+                    f"<td class='{cls}'{title_attr}><span class='old-val'>{_html_fmt(info['prod'])}</span>"
                     f"<span class='new-val'>{_html_fmt(info['ppe'])}</span></td>"
                 )
             else:
@@ -578,7 +950,44 @@ def _updated_table_html(updated_rows, key_columns, non_key_cols) -> str:
     return "".join(parts)
 
 
-def generate_html_report(results: list[dict], output_path: Path, prod_label: str, ppe_label: str):
+def _plain_table_html(df: pd.DataFrame) -> str:
+    """Like df.to_html(), but renders a _validation column as a colored
+    badge instead of plain text."""
+    if df is None or df.empty:
+        return "<p>(none)</p>"
+    cols = list(df.columns)
+    parts = ["<table><tr>"] + [f"<th>{html.escape(str(c))}</th>" for c in cols] + ["</tr>"]
+    for _, row in df.iterrows():
+        parts.append("<tr>")
+        for c in cols:
+            v = row[c]
+            if c == "_validation":
+                badge_cls = "badge-expected" if v == "Expected" else "badge-unexpected"
+                parts.append(f"<td><span class='{badge_cls}'>{html.escape(str(v))}</span></td>")
+            else:
+                parts.append(f"<td>{_html_fmt(v)}</td>")
+        parts.append("</tr>")
+    parts.append("</table>")
+    return "".join(parts)
+
+
+def _missing_expectations_html(missing: list[dict]) -> str:
+    if not missing:
+        return "<p>(none)</p>"
+    parts = ["<table><tr><th>Type</th><th>Reason</th><th>Issue</th><th>Detail</th></tr>"]
+    for m in missing:
+        parts.append(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
+                html.escape(m["type"]), html.escape(m.get("reason", "")),
+                html.escape(m["why"]), html.escape(m["detail"]),
+            )
+        )
+    parts.append("</table>")
+    return "".join(parts)
+
+
+def generate_html_report(results: list[dict], output_path: Path, prod_label: str, ppe_label: str,
+                          changed_rows_summary: dict | None = None):
     css = """
     <style>
         body { font-family: -apple-system, Segoe UI, Arial, sans-serif; margin: 24px; color: #1a1a1a; }
@@ -604,10 +1013,19 @@ def generate_html_report(results: list[dict], output_path: Path, prod_label: str
         details { margin: 8px 0; }
         details > summary { cursor: pointer; font-weight: 600; padding: 4px 0; }
         .changed-cell { background: #FFF6D8; }
+        .changed-cell-expected { background: #d9ead3; }
+        .changed-cell-unexpected { background: #fbe0e0; }
         .old-val { color: #b30000; text-decoration: line-through; margin-right: 6px; }
         .old-val::after { content: " \\2192 "; text-decoration: none; color: #555; }
         .new-val { color: #1a7a1a; font-weight: 700; }
         .null-val { color: #999; font-style: italic; }
+        .badge-expected { background: #d9ead3; color: #1a7a1a; padding: 2px 8px; border-radius: 10px;
+                           font-size: 12px; font-weight: 600; }
+        .badge-unexpected { background: #fbe0e0; color: #b30000; padding: 2px 8px; border-radius: 10px;
+                             font-size: 12px; font-weight: 600; }
+        .validation-ok { color: #1a7a1a; font-weight: 600; }
+        .validation-issue { color: #b30000; font-weight: 600; }
+        .validation-none { color: #888; }
     </style>
     """
     js = """
@@ -628,25 +1046,49 @@ def generate_html_report(results: list[dict], output_path: Path, prod_label: str
         f"<strong>Updated</strong> = value changed (old value struck through → new value). "
         f"<strong>Deleted</strong> = in {prod_label}, not in {ppe_label}. "
         "Click a row below to expand its details.</p>",
-        "<table class='summary-table'><tr><th>Query</th><th>Status</th><th>Mode</th><th>Key Columns</th>"
-        f"<th>{prod_label} Rows</th><th>{ppe_label} Rows</th><th>Added</th><th>Updated</th><th>Deleted</th><th>Error</th></tr>",
     ]
+
+    if changed_rows_summary:
+        cr = changed_rows_summary
+        html_parts.append(
+            f"<p class='meta'><strong>Changed-rows coverage</strong> "
+            f"({html.escape(cr['source'])}, {html.escape(cr['env'])}): {cr['matched']} of {cr['total']} "
+            "claimed change(s) observed in at least one query's diff below.</p>"
+        )
+        if not cr["unmatched_df"].empty:
+            html_parts.append(
+                f"<details open><summary>Claimed changes never observed in any query's diff "
+                f"({len(cr['unmatched_df'])}) — may mean the deployment didn't take effect, or none of these "
+                "queries cover that data</summary>"
+            )
+            html_parts.append(cr["unmatched_df"].to_html(index=False, escape=True))
+            html_parts.append("</details>")
+
+    html_parts.append(
+        "<table class='summary-table'><tr><th>Query</th><th>Status</th><th>Mode</th><th>Key Columns</th>"
+        f"<th>{prod_label} Rows</th><th>{ppe_label} Rows</th><th>Added</th><th>Updated</th><th>Deleted</th>"
+        "<th>Validation</th><th>Error</th></tr>"
+    )
 
     for i, r in enumerate(results):
         detail_id = f"detail-{i}"
         if r.get("status") == "ERROR":
             html_parts.append(
                 f"<tr class='row-ERROR'><td>{html.escape(r['name'])}</td><td class='status-ERROR'>ERROR</td>"
-                f"<td colspan='6'></td><td>{html.escape(r.get('error',''))}</td></tr>"
+                f"<td colspan='7'></td><td>{html.escape(r.get('error',''))}</td></tr>"
             )
             continue
         status = r["status"]
+        vstatus = r.get("validation_status", "Not checked")
+        vclass = ("validation-ok" if vstatus == "All validated"
+                  else "validation-none" if vstatus == "Not checked" else "validation-issue")
         html_parts.append(
             f"<tr class='summary-row row-{status}' onclick=\"toggleDetail('{detail_id}')\">"
             f"<td>{html.escape(r['name'])}</td><td class='status-{status}'>{status}</td>"
             f"<td>{r['mode']}</td><td>{html.escape(', '.join(r.get('key_columns') or []) or '(none)')}</td>"
             f"<td>{r['prod_row_count']}</td><td>{r['ppe_row_count']}</td>"
-            f"<td>{r['added_count']}</td><td>{r['updated_count']}</td><td>{r['deleted_count']}</td><td></td></tr>"
+            f"<td>{r['added_count']}</td><td>{r['updated_count']}</td><td>{r['deleted_count']}</td>"
+            f"<td class='{vclass}'>{html.escape(vstatus)}</td><td></td></tr>"
         )
     html_parts.append("</table>")
 
@@ -667,10 +1109,17 @@ def generate_html_report(results: list[dict], output_path: Path, prod_label: str
                 f"{prod_label}-only columns: {html.escape(', '.join(r['prod_only_columns']) or '(none)')} &nbsp;|&nbsp; "
                 f"{ppe_label}-only columns: {html.escape(', '.join(r['ppe_only_columns']) or '(none)')}</p>"
             )
+        if r.get("validation_checked"):
+            vstatus2 = r.get("validation_status", "Not checked")
+            vclass2 = ("validation-ok" if vstatus2 == "All validated"
+                       else "validation-none" if vstatus2 == "Not checked" else "validation-issue")
+            html_parts.append(f"<p class='meta'>Validation: <span class='{vclass2}'>{html.escape(vstatus2)}</span> "
+                               "— rows/cells below are tagged Expected (green) or Unexpected (red); "
+                               "hover a changed cell for the reason.</p>")
 
         html_parts.append(f"<details open><summary>Added ({r['added_count']}) "
                            f"— in {ppe_label}, not in {prod_label}</summary>")
-        html_parts.append(r["added_rows"].to_html(index=False, escape=True) if not r["added_rows"].empty else "<p>(none)</p>")
+        html_parts.append(_plain_table_html(r["added_rows"]))
         html_parts.append("</details>")
 
         if r["mode"] == "keyed":
@@ -686,7 +1135,7 @@ def generate_html_report(results: list[dict], output_path: Path, prod_label: str
 
         html_parts.append(f"<details open><summary>Deleted ({r['deleted_count']}) "
                            f"— in {prod_label}, not in {ppe_label}</summary>")
-        html_parts.append(r["deleted_rows"].to_html(index=False, escape=True) if not r["deleted_rows"].empty else "<p>(none)</p>")
+        html_parts.append(_plain_table_html(r["deleted_rows"]))
         html_parts.append("</details>")
 
         if r["mode"] == "keyed" and not r["duplicate_keys"].empty:
@@ -696,10 +1145,17 @@ def generate_html_report(results: list[dict], output_path: Path, prod_label: str
             html_parts.append(r["duplicate_keys"].to_html(index=False, escape=True))
             html_parts.append("</details>")
 
+        if r.get("missing_expectations"):
+            html_parts.append(f"<details open><summary>Missing expected changes "
+                               f"({len(r['missing_expectations'])}) — listed in the requirement but not "
+                               "observed in this diff</summary>")
+            html_parts.append(_missing_expectations_html(r["missing_expectations"]))
+            html_parts.append("</details>")
+
         html_parts.append("</div>")
 
     html_parts.append("</body></html>")
-    output_path.write_text("\n".join(html_parts))
+    output_path.write_text("\n".join(html_parts), encoding="utf-8")
 
 
 # --------------------------------------------------------------------------
@@ -721,17 +1177,43 @@ def main():
                               "--key CustomerId,Region. May be repeated. Only valid together with --file; "
                               "overrides any entry for this query in --keys-file. Use to test a key without "
                               "editing the keys file.")
+    parser.add_argument("--expectations-file", default=None,
+                         help="Path to a JSON file mapping query name -> list of expected changes to validate "
+                              "Added/Updated/Deleted results against (default: expectations.json if it exists; "
+                              "see expectations.example.json)")
+    parser.add_argument("--changed-rows-file", default=None,
+                         help="Path to a .sql file that returns the canonical list of rows a requirement actually "
+                              "changed (default: changed_rows.sql if it exists). Run once, against --changed-rows-env. "
+                              "Every query's Added/Updated/Deleted diff is cross-checked against this result.")
+    parser.add_argument("--changed-rows-key", default=None,
+                         help="Comma-separated key column name(s) AS THEY APPEAR in the changed-rows query result "
+                              "that identify a changed entity, e.g. --changed-rows-key CustomerId. Required if "
+                              "--changed-rows-file is used (or defaulted).")
+    parser.add_argument("--changed-rows-env", choices=["prod", "ppe"], default="ppe",
+                         help="Which environment to run the changed-rows query against (default: ppe)")
+    parser.add_argument("--changed-rows-reason-column", default=None,
+                         help="Optional column in the changed-rows query result whose value is shown as the "
+                              "'reason' for an Expected tag (e.g. a ticket ID or change-type column)")
+    parser.add_argument("--changed-rows-map", action="append", default=None,
+                         help="Mapping from this query's column(s) to the changed-rows table's column(s) when "
+                              "names differ, e.g. --changed-rows-map OrderId=SourceOrderId. May be repeated or "
+                              "comma-separated. Only valid together with --file; overrides any changed_rows_map "
+                              "in --keys-file for this query. If omitted, columns with identical names in both "
+                              "are auto-matched.")
     args = parser.parse_args()
 
     if args.key and not args.file:
         parser.error("--key requires --file (a key applies to one query); "
                      "use --keys-file to set keys for multiple queries at once.")
+    if args.changed_rows_map and not args.file:
+        parser.error("--changed-rows-map requires --file (it applies to one query); "
+                     "use changed_rows_map entries in --keys-file for multiple queries at once.")
 
     config_path = Path(args.config)
     if not config_path.exists():
         print(f"Config file not found: {config_path}", file=sys.stderr)
         sys.exit(1)
-    config = json.loads(config_path.read_text())
+    config = json.loads(config_path.read_text(encoding="utf-8"))
 
     driver = config.get("driver", "ODBC Driver 18 for SQL Server")
     prod_label = config.get("prod", {}).get("label", "Prod")
@@ -751,6 +1233,57 @@ def main():
 
     cli_key_columns = parse_key_arg(args.key)
 
+    if args.expectations_file:
+        exp_path = Path(args.expectations_file)
+        if not exp_path.exists():
+            print(f"Expectations file not found: {exp_path}", file=sys.stderr)
+            sys.exit(1)
+        expectations_config = load_expectations(exp_path)
+    else:
+        default_exp_file = Path("expectations.json")
+        expectations_config = load_expectations(default_exp_file) if default_exp_file.exists() else {}
+
+    # Changed-rows table: the canonical list of rows a requirement actually
+    # changed. Loaded once, up front, then cross-checked against every
+    # query's diff below.
+    changed_rows_df = None
+    changed_rows_key = None
+    changed_rows_source_name = None
+    changed_rows_env_label = None
+    changed_rows_matched_tracker: set = set()
+
+    cr_path_arg = args.changed_rows_file
+    default_cr_path = Path("changed_rows.sql")
+    cr_path = Path(cr_path_arg) if cr_path_arg else (default_cr_path if default_cr_path.exists() else None)
+    if cr_path:
+        if not cr_path.exists():
+            print(f"Changed-rows file not found: {cr_path}", file=sys.stderr)
+            sys.exit(1)
+        if not args.changed_rows_key:
+            print("--changed-rows-key is required when using a changed-rows file "
+                  f"(list the key column(s) as they appear in {cr_path}'s result, e.g. --changed-rows-key CustomerId)",
+                  file=sys.stderr)
+            sys.exit(1)
+        changed_rows_key = [c.strip() for c in args.changed_rows_key.split(",") if c.strip()]
+        changed_rows_env_label = ppe_label if args.changed_rows_env == "ppe" else prod_label
+        cr_conn_str = ppe_conn_str if args.changed_rows_env == "ppe" else prod_conn_str
+        cr_sql = cr_path.read_text(encoding="utf-8")
+        print(f"Loading changed-rows table from {cr_path.name} (against {changed_rows_env_label})...")
+        try:
+            changed_rows_df = run_query(cr_conn_str, cr_sql)
+        except Exception as e:
+            print(f"Changed-rows query failed: {e}", file=sys.stderr)
+            sys.exit(1)
+        missing_cr_cols = [c for c in changed_rows_key if c not in changed_rows_df.columns]
+        if missing_cr_cols:
+            print(f"Changed-rows key column(s) {missing_cr_cols} not found in the changed-rows query result. "
+                  f"Columns are: {list(changed_rows_df.columns)}", file=sys.stderr)
+            sys.exit(1)
+        changed_rows_source_name = cr_path.name
+        print(f"  -> {len(changed_rows_df)} row(s)")
+
+    cli_changed_rows_map = parse_changed_rows_map_arg(args.changed_rows_map)
+
     queries_dir = Path(args.queries_dir)
     query_files = discover_query_files(queries_dir, args.file)
     if not query_files:
@@ -761,15 +1294,36 @@ def main():
 
     results = []
     for path in query_files:
-        key_columns = cli_key_columns if (args.file and cli_key_columns) else keys_config.get(path.stem)
+        query_cfg = keys_config.get(path.stem, {})
+        key_columns = cli_key_columns if (args.file and cli_key_columns) else query_cfg.get("key")
+        changed_rows_map = cli_changed_rows_map if (args.file and cli_changed_rows_map) else query_cfg.get("changed_rows_map")
+        expectations = expectations_config.get(path.stem)
         label = f" (key: {', '.join(key_columns)})" if key_columns else ""
+        label += f" (checking {len(expectations)} expectation(s))" if expectations else ""
+        label += " (checking changed-rows table)" if changed_rows_df is not None else ""
         print(f"  - {path.name}{label}")
         try:
-            entry = process_query_file(path, prod_conn_str, ppe_conn_str, key_columns)
+            entry = process_query_file(path, prod_conn_str, ppe_conn_str, key_columns, expectations,
+                                        changed_rows_df, changed_rows_map, args.changed_rows_reason_column,
+                                        changed_rows_matched_tracker)
         except Exception:
             entry = {"name": path.stem, "file": str(path), "status": "ERROR", "error": traceback.format_exc()}
         results.append(entry)
         print(f"    -> {entry.get('status')}")
+
+    changed_rows_summary = None
+    if changed_rows_df is not None:
+        unmatched_df = (changed_rows_df.drop(index=sorted(changed_rows_matched_tracker))
+                         if changed_rows_matched_tracker else changed_rows_df.copy())
+        changed_rows_summary = {
+            "total": len(changed_rows_df),
+            "matched": len(changed_rows_matched_tracker),
+            "unmatched_df": unmatched_df.reset_index(drop=True),
+            "source": changed_rows_source_name,
+            "env": changed_rows_env_label,
+        }
+        print(f"Changed-rows coverage: {changed_rows_summary['matched']} of {changed_rows_summary['total']} "
+              "claimed change(s) observed in at least one query's diff")
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -777,12 +1331,12 @@ def main():
 
     if args.format in ("excel", "both"):
         xlsx_path = output_dir / f"comparison_report_{timestamp}.xlsx"
-        generate_excel_report(results, xlsx_path, prod_label, ppe_label)
+        generate_excel_report(results, xlsx_path, prod_label, ppe_label, changed_rows_summary)
         print(f"Excel report: {xlsx_path}")
 
     if args.format in ("html", "both"):
         html_path = output_dir / f"comparison_report_{timestamp}.html"
-        generate_html_report(results, html_path, prod_label, ppe_label)
+        generate_html_report(results, html_path, prod_label, ppe_label, changed_rows_summary)
         print(f"HTML report: {html_path}")
 
     mismatches = [r for r in results if r.get("status") == "MISMATCH"]

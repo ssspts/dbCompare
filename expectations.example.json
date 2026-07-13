@@ -1,0 +1,22 @@
+{
+  "sample_query": [
+    {
+      "type": "update",
+      "key": {"CustomerId": 5},
+      "column": "Amount",
+      "from": 20,
+      "to": 99,
+      "reason": "JIRA-123: Q3 pricing adjustment"
+    },
+    {
+      "type": "add",
+      "match": {"Region": "APAC"},
+      "reason": "JIRA-124: new APAC region rollout"
+    },
+    {
+      "type": "delete",
+      "match": {"Status": "Deprecated"},
+      "reason": "JIRA-125: cleanup of deprecated customers"
+    }
+  ]
+}

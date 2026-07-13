@@ -1,0 +1,1 @@
+{"legacy_q": "CustomerId", "legacy_list_q": ["A", "B"], "extended_q": {"key": ["OrderId"], "changed_rows_map": {"OrderId": "SourceOrderId"}}, "multiset_with_map": {"changed_rows_map": {"Region": "Region"}}}

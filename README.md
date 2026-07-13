@@ -86,6 +86,22 @@ automatically if present, or point to it explicitly with `--keys-file`.
 Any query not listed falls back to multiset comparison — you don't need to
 list every query.
 
+A query entry can also be an object instead of a plain list, if you also
+want that query cross-checked against a changed-rows table (see the next
+section) with a key name that differs from the changed-rows table's:
+
+```json
+{
+  "orders_by_day": {
+    "key": ["OrderId"],
+    "changed_rows_map": {"OrderId": "SourceOrderId"}
+  }
+}
+```
+
+`"key"` may be omitted entirely for a multiset-mode query that still wants
+`changed_rows_map` cross-referencing on its Added/Deleted rows.
+
 **2. `--key` on the command line** — for a one-off run of a single query
 via `--file`, without editing the keys file:
 
@@ -96,6 +112,129 @@ python compare_sql.py --config config.json --file queries/orders.sql --key Order
 
 `--key` requires `--file` (a key applies to one query) and overrides
 whatever `keys.json` says for that query, if anything.
+
+## Validating that a mismatch matches a requirement (optional)
+
+When you have a requirement describing changes that were *supposed* to be
+made in PPE, you can list those expected changes and the script will check
+every Added/Updated/Deleted item it finds against them -- so a MISMATCH
+result doesn't automatically mean something's wrong, it means "here's what
+differs, and here's whether that's the change you asked for."
+
+Each observed difference is tagged:
+
+- **Expected** (green) -- matches something in the requirement. Shown with
+  the reason/ticket you gave it.
+- **Unexpected** (red) -- doesn't match anything in the requirement. Needs
+  investigation -- could be a bug, a side effect, or drift unrelated to the
+  requirement.
+
+And the reverse is checked too -- **missing expected changes**: something
+the requirement said should happen, but wasn't observed in the diff at all
+(the deployment may not have taken effect, or the requirement doesn't match
+what's actually in the query results).
+
+**`expectations.json`** (or any file passed via `--expectations-file`) maps
+query name to a list of expected changes. Copy `expectations.example.json`
+to `expectations.json` and edit it; it's picked up automatically if
+present. Three types:
+
+```json
+{
+  "sample_query": [
+    {
+      "type": "update",
+      "key": {"CustomerId": 5},
+      "column": "Amount",
+      "from": 20,
+      "to": 99,
+      "reason": "JIRA-123: Q3 pricing adjustment"
+    },
+    {
+      "type": "add",
+      "match": {"Region": "APAC"},
+      "reason": "JIRA-124: new APAC region rollout"
+    },
+    {
+      "type": "delete",
+      "match": {"Status": "Deprecated"},
+      "reason": "JIRA-125: cleanup of deprecated customers"
+    }
+  ]
+}
+```
+
+- `type: "update"` needs a query run in **keyed mode** (it checks a specific
+  column's before/after value for a specific key) -- against a multiset-mode
+  query it's reported as "not applicable" rather than silently ignored.
+- `type: "add"` / `"delete"` use `match` -- a partial set of column values
+  that identifies the row(s); works in either mode.
+- `reason` is free text (a ticket ID, a one-line explanation) shown
+  alongside the Expected tag so you know *why* it's expected.
+
+In the report: the Summary table gets a **Validation** column
+("All validated" / "N unexpected, M missing" / "Not checked" for queries
+with no expectations listed). Added/Deleted tables get an extra Validation
+badge + reason per row. The Updated table's changed cells turn green
+(Expected) or red (Unexpected), with the reason as a tooltip in HTML or a
+cell comment in Excel. Queries with unmet expectations get an extra
+"Missing expected changes" section listing what wasn't observed and why
+(not found at all, found with a different value than expected, found as a
+whole added/deleted row instead of a column update, or not applicable to a
+multiset-mode query).
+
+If you have the actual requirement text or ticket, share it and it can be
+translated into this format directly.
+
+## Validating against a changed-rows table (alternative to expectations.json)
+
+If instead of hand-listing expected changes you have (or can write) a single
+query -- a join across a few tables -- that returns the actual rows a
+deployment touched, point the script at that instead. It's simpler: no
+per-row JSON authoring, and it's the *actual* record of what changed rather
+than a manually maintained list that can drift out of date.
+
+```bash
+cp changed_rows.example.sql changed_rows.sql   # edit with your real query
+python compare_sql.py --config config.json --changed-rows-key CustomerId
+```
+
+How it works:
+
+1. **`changed_rows.sql`** (or `--changed-rows-file`) is run once, by default
+   against PPE (`--changed-rows-env prod` to run it against Prod instead).
+2. **`--changed-rows-key`** names the column(s) in that result that identify
+   a changed entity, e.g. `--changed-rows-key CustomerId` or a composite
+   `--changed-rows-key CustomerId,Region`.
+3. **`--changed-rows-reason-column`** (optional) names a column in that
+   result -- a ticket ID, change-type, description -- shown as the "reason"
+   next to every Expected tag, same as `expectations.json`'s `reason`.
+4. Every compare query's Added/Updated/Deleted diff is then cross-checked:
+   if a query's key column has the *same name* in the changed-rows result,
+   it's auto-matched; if the names differ, add `changed_rows_map` to that
+   query's entry in `keys.json` (see above) or pass `--changed-rows-map
+   LocalColumn=ChangedRowsColumn` for a single `--file` run. A query with no
+   key at all can still be checked on its Added/Deleted rows by giving it a
+   `changed_rows_map` without a `"key"`.
+
+This uses the exact same Expected/Unexpected tagging as `expectations.json`
+-- they're additive, so you can use one or both together (a diff item only
+needs to match *either* source to count as Expected).
+
+One extra thing you get here that `expectations.json` doesn't give you
+automatically: a top-level **changed-rows coverage** section (before the
+per-query list) showing how many of the changed-rows table's claimed
+changes were actually observed in at least one query's diff, and listing
+any that weren't -- useful for catching a change that didn't fully deploy,
+or a query that should exist but doesn't yet cover that data.
+
+**Note:** the changed-rows table only tells us *which row* changed, not
+*which column*. So for an Updated row, if its key matches the changed-rows
+table, every changed column on that row is marked Expected -- if a row
+happens to have an unrelated column also change at the same time, that
+would currently be marked Expected too. `expectations.json`'s `type:
+"update"` entries are more precise here (they check a specific column's
+before/after value) if you need that level of rigor for a particular query.
 
 ## Running
 
@@ -114,12 +253,25 @@ python compare_sql.py --config config.json --keys-file keys.json
 
 # Custom queries dir / output dir / report format
 python compare_sql.py --config config.json --queries-dir my_queries --output-dir out --format excel
+
+# Validate mismatches against a requirement's expected changes (manual JSON)
+python compare_sql.py --config config.json --expectations-file expectations.json
+
+# Validate mismatches against a changed-rows table (see changed_rows.example.sql)
+python compare_sql.py --config config.json --changed-rows-key CustomerId
+python compare_sql.py --config config.json --changed-rows-file changed_rows.sql \
+    --changed-rows-key CustomerId --changed-rows-reason-column ChangeReason --changed-rows-env ppe
+
+# Single-query run with an explicit changed-rows column mapping
+python compare_sql.py --config config.json --file queries/orders.sql --key OrderId \
+    --changed-rows-map OrderId=SourceOrderId
 ```
 
 `--format` accepts `excel`, `html`, or `both` (default `both`).
 
 Reports are written to `reports/comparison_report_<timestamp>.xlsx` and
-`.html`.
+`.html`. If a changed-rows table was used, both reports open with a
+**changed-rows coverage** section above the per-query list.
 
 ### HTML report
 

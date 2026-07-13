@@ -1,4 +1,12 @@
 {
   "sample_query": ["CustomerId"],
-  "daily_totals": "OrderDate,Region"
+  "daily_totals": "OrderDate,Region",
+
+  "orders_by_day": {
+    "key": ["OrderId"],
+    "changed_rows_map": {"OrderId": "SourceOrderId"}
+  },
+  "region_summary": {
+    "changed_rows_map": {"Region": "Region"}
+  }
 }
