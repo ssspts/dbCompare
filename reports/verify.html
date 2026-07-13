@@ -1,0 +1,102 @@
+<html><head><meta charset='utf-8'>
+
+    <style>
+        body { font-family: -apple-system, Segoe UI, Arial, sans-serif; margin: 24px; color: #1a1a1a; }
+        h1 { font-size: 20px; }
+        h2 { font-size: 16px; margin-top: 36px; border-bottom: 2px solid #305496; padding-bottom: 4px; }
+        table { border-collapse: collapse; margin: 8px 0 16px 0; width: 100%; font-size: 13px; }
+        th, td { border: 1px solid #ccc; padding: 4px 8px; text-align: left; }
+        th { background: #305496; color: white; }
+        tr:nth-child(even) { background: #f7f7f7; }
+        .status-MATCH { color: #1a7a1a; font-weight: bold; }
+        .status-MISMATCH { color: #b30000; font-weight: bold; }
+        .status-ERROR { color: #b36b00; font-weight: bold; }
+        .meta { color: #555; font-size: 13px; }
+        .summary-table td, .summary-table th { text-align: center; }
+        .summary-table td:first-child, .summary-table th:first-child { text-align: left; }
+    </style>
+    
+</head><body>
+<h1>SQL Server Prod vs PPE Comparison Report</h1>
+<p class='meta'>Generated: 2026-07-11T15:48:33</p>
+<h2>Summary</h2>
+<table class='summary-table'><tr><th>Query</th><th>Status</th><th>Prod Rows</th><th>PPE Rows</th><th>Matched Rows</th><th>Rows Only In Prod</th><th>Rows Only In PPE</th><th>Error</th></tr>
+<tr><td>order_independent_match</td><td class='status-MATCH'>MATCH</td><td>3</td><td>3</td><td>3</td><td>0</td><td>0</td><td></td></tr>
+<tr><td>changed_value</td><td class='status-MISMATCH'>MISMATCH</td><td>3</td><td>3</td><td>2</td><td>1</td><td>1</td><td></td></tr>
+<tr><td>duplicate_rows</td><td class='status-MISMATCH'>MISMATCH</td><td>2</td><td>1</td><td>1</td><td>1</td><td>0</td><td></td></tr>
+<tr><td>nan_and_reorder</td><td class='status-MATCH'>MATCH</td><td>2</td><td>2</td><td>2</td><td>0</td><td>0</td><td></td></tr>
+</table>
+<h2>order_independent_match</h2>
+<p class='meta'>Prod rows: 3 &nbsp;|&nbsp; PPE rows: 3 &nbsp;|&nbsp; Matched: 3 &nbsp;|&nbsp; Status: <span class='status-MATCH'>MATCH</span></p>
+<p><strong>Rows only in Prod</strong> <span class='meta'>(_occurrences = how many times this exact row appears)</span></p>
+<p>(none)</p>
+<p><strong>Rows only in PPE</strong></p>
+<p>(none)</p>
+<h2>changed_value</h2>
+<p class='meta'>Prod rows: 3 &nbsp;|&nbsp; PPE rows: 3 &nbsp;|&nbsp; Matched: 2 &nbsp;|&nbsp; Status: <span class='status-MISMATCH'>MISMATCH</span></p>
+<p><strong>Rows only in Prod</strong> <span class='meta'>(_occurrences = how many times this exact row appears)</span></p>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th>id</th>
+      <th>name</th>
+      <th>amt</th>
+      <th>_occurrences</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>3</td>
+      <td>c</td>
+      <td>30.0</td>
+      <td>1</td>
+    </tr>
+  </tbody>
+</table>
+<p><strong>Rows only in PPE</strong></p>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th>id</th>
+      <th>name</th>
+      <th>amt</th>
+      <th>_occurrences</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>3</td>
+      <td>c</td>
+      <td>99.0</td>
+      <td>1</td>
+    </tr>
+  </tbody>
+</table>
+<h2>duplicate_rows</h2>
+<p class='meta'>Prod rows: 2 &nbsp;|&nbsp; PPE rows: 1 &nbsp;|&nbsp; Matched: 1 &nbsp;|&nbsp; Status: <span class='status-MISMATCH'>MISMATCH</span></p>
+<p><strong>Rows only in Prod</strong> <span class='meta'>(_occurrences = how many times this exact row appears)</span></p>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th>id</th>
+      <th>val</th>
+      <th>_occurrences</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>1</td>
+      <td>5</td>
+      <td>1</td>
+    </tr>
+  </tbody>
+</table>
+<p><strong>Rows only in PPE</strong></p>
+<p>(none)</p>
+<h2>nan_and_reorder</h2>
+<p class='meta'>Prod rows: 2 &nbsp;|&nbsp; PPE rows: 2 &nbsp;|&nbsp; Matched: 2 &nbsp;|&nbsp; Status: <span class='status-MATCH'>MATCH</span></p>
+<p><strong>Rows only in Prod</strong> <span class='meta'>(_occurrences = how many times this exact row appears)</span></p>
+<p>(none)</p>
+<p><strong>Rows only in PPE</strong></p>
+<p>(none)</p>
+</body></html>

@@ -1,0 +1,29 @@
+<html><head><meta charset='utf-8'>
+
+    <style>
+        body { font-family: -apple-system, Segoe UI, Arial, sans-serif; margin: 24px; color: #1a1a1a; }
+        h1 { font-size: 20px; }
+        h2 { font-size: 16px; margin-top: 36px; border-bottom: 2px solid #305496; padding-bottom: 4px; }
+        h3 { font-size: 14px; margin-top: 20px; }
+        table { border-collapse: collapse; margin: 8px 0 16px 0; width: 100%; font-size: 13px; }
+        th, td { border: 1px solid #ccc; padding: 4px 8px; text-align: left; }
+        th { background: #305496; color: white; }
+        tr:nth-child(even) { background: #f7f7f7; }
+        .status-MATCH { color: #1a7a1a; font-weight: bold; }
+        .status-MISMATCH { color: #b30000; font-weight: bold; }
+        .status-ERROR { color: #b36b00; font-weight: bold; }
+        .meta { color: #555; font-size: 13px; }
+        .summary-table td, .summary-table th { text-align: center; }
+        .summary-table td:first-child, .summary-table th:first-child { text-align: left; }
+    </style>
+    
+</head><body>
+<h1>SQL Server Prod vs PPE Comparison Report</h1>
+<p class='meta'>Generated: 2026-07-13T23:07:50</p>
+<h2>Summary</h2>
+<table class='summary-table'><tr><th>Query</th><th>Status</th><th>Mode</th><th>Key Columns</th><th>Prod Rows</th><th>PPE Rows</th><th>Differences</th><th>Error</th></tr>
+<tr><td>sample_query</td><td class='status-ERROR'>ERROR</td><td colspan='5'></td><td>Prod query failed: pyodbc is not installed. Run: pip install pyodbc (and make sure the Microsoft ODBC Driver for SQL Server is installed).</td></tr>
+</table>
+<h2>sample_query</h2>
+<p class='status-ERROR'>ERROR: Prod query failed: pyodbc is not installed. Run: pip install pyodbc (and make sure the Microsoft ODBC Driver for SQL Server is installed).</p>
+</body></html>

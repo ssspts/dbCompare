@@ -1,0 +1,15 @@
+{
+  "driver": "ODBC Driver 18 for SQL Server",
+  "prod": {
+    "label": "Prod",
+    "server": "prod-sql-server.company.com",
+    "port": 1433,
+    "database": "MyDatabase"
+  },
+  "ppe": {
+    "label": "PPE",
+    "server": "ppe-sql-server.company.com",
+    "port": 1433,
+    "database": "MyDatabase"
+  }
+}

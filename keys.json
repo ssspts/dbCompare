@@ -1,0 +1,4 @@
+{
+  "sample_query": ["CustomerId"],
+  "daily_totals": "OrderDate,Region"
+}
