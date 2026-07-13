@@ -6,19 +6,30 @@ Connects to a Prod and a PPE SQL Server instance (Windows/Integrated auth,
 Encrypt + TrustServerCertificate enabled), runs one or more .sql query files
 against both, and compares the results, writing an Excel + HTML diff report.
 
-Two comparison modes, chosen per-query:
+Differences are reported using PPE as the "changed" side relative to Prod:
+
+  * Added   -- present in PPE, not in Prod (new in PPE)
+  * Deleted -- present in Prod, not in PPE (removed from PPE)
+  * Updated -- same key present on both sides, but one or more column values
+               differ (only available in keyed mode -- see below)
+
+Both reports show only a one-line summary per query at first; click a query
+(HTML) or use the row-group +/- (Excel) to expand its Added/Updated/Deleted
+detail underneath.
+
+Two comparison modes, chosen per query:
 
   * Keyed (precise column-level diff) -- used when key column(s) are known
     for a query, either from a --keys-file JSON mapping or a --key CLI
-    argument. Rows are matched by key, so a changed value is reported as
-    "column X changed from A to B" for that key.
+    argument. Updated rows are shown as a single table with every column;
+    changed cells show the old value struck through next to the new value.
 
   * Multiset (order/key-independent, the default) -- used when no key is
     known for a query. Full rows are compared as a bag: a row matches if the
     same combination of values appears the same number of times on both
-    sides, regardless of order. A changed value in a row shows up as one row
-    "only in Prod" and one "only in PPE" rather than a precise diff, since
-    there's no key to say the two rows are "the same" record.
+    sides, regardless of order. There's no "Updated" in this mode -- a
+    changed value in a row shows up as one Deleted row + one Added row,
+    since there's no key to say the two rows are "the same" record.
 
 Usage:
     # Run every .sql file in ./queries against Prod/PPE (multiset mode
@@ -43,6 +54,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import html
 import json
 import sys
 import traceback
@@ -103,6 +115,12 @@ def _values_equal(a, b) -> bool:
     return a == b
 
 
+def _fmt_value(v) -> str:
+    if v is None or (isinstance(v, float) and pd.isna(v)) or pd.isna(v):
+        return "NULL"
+    return str(v)
+
+
 def _row_key(row: pd.Series, cols: list[str]) -> tuple:
     values = []
     for c in cols:
@@ -125,6 +143,14 @@ def _counter_to_df(counter: Counter, cols: list[str]) -> pd.DataFrame:
     return pd.DataFrame(records, columns=list(cols) + ["_occurrences"])
 
 
+def _with_occurrences(df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
+    if df.empty:
+        return pd.DataFrame(columns=list(cols) + ["_occurrences"])
+    df = df.copy()
+    df["_occurrences"] = 1
+    return df
+
+
 def compare_dataframes(df_prod: pd.DataFrame, df_ppe: pd.DataFrame, key_columns: list[str] | None = None) -> dict:
     """Dispatch to keyed or multiset comparison depending on whether key
     columns were supplied for this query."""
@@ -135,14 +161,15 @@ def compare_dataframes(df_prod: pd.DataFrame, df_ppe: pd.DataFrame, key_columns:
 
 def _compare_multiset(df_prod: pd.DataFrame, df_ppe: pd.DataFrame) -> dict:
     """No key available: compare full rows as an order-independent multiset.
-    A changed value in a row surfaces as one row only-in-Prod + one row
-    only-in-PPE, since there's no key to pair them up precisely."""
+    A changed value in a row surfaces as one Deleted row + one Added row,
+    since there's no key to pair them up precisely."""
     prod_cols = list(df_prod.columns)
     ppe_cols = list(df_ppe.columns)
     common_cols = [c for c in prod_cols if c in ppe_cols]
 
     result = {
         "mode": "multiset",
+        "key_columns": None,
         "schema_match": prod_cols == ppe_cols,
         "prod_only_columns": [c for c in prod_cols if c not in ppe_cols],
         "ppe_only_columns": [c for c in ppe_cols if c not in prod_cols],
@@ -153,28 +180,31 @@ def _compare_multiset(df_prod: pd.DataFrame, df_ppe: pd.DataFrame) -> dict:
     prod_counter = Counter(_row_key(df_prod.iloc[i], common_cols) for i in range(len(df_prod)))
     ppe_counter = Counter(_row_key(df_ppe.iloc[i], common_cols) for i in range(len(df_ppe)))
 
-    only_prod_counter = prod_counter - ppe_counter  # Counter subtraction: keeps only positive remainders
-    only_ppe_counter = ppe_counter - prod_counter
-    matched_count = sum((prod_counter & ppe_counter).values())  # intersection = min counts per row value
+    deleted_counter = prod_counter - ppe_counter  # in Prod, not in PPE -> deleted from PPE
+    added_counter = ppe_counter - prod_counter    # in PPE, not in Prod -> added to PPE
+    matched_count = sum((prod_counter & ppe_counter).values())
 
     result["matched_row_count"] = matched_count
-    result["rows_only_in_prod"] = _counter_to_df(only_prod_counter, common_cols)
-    result["rows_only_in_ppe"] = _counter_to_df(only_ppe_counter, common_cols)
-    result["diff_count"] = (
-        int(result["rows_only_in_prod"]["_occurrences"].sum() if not result["rows_only_in_prod"].empty else 0)
-        + int(result["rows_only_in_ppe"]["_occurrences"].sum() if not result["rows_only_in_ppe"].empty else 0)
-    )
+    result["deleted_rows"] = _counter_to_df(deleted_counter, common_cols)
+    result["added_rows"] = _counter_to_df(added_counter, common_cols)
+    result["updated_rows"] = []
+    result["duplicate_keys"] = pd.DataFrame()
 
-    is_match = result["schema_match"] and result["diff_count"] == 0
-    result["status"] = "MATCH" if is_match else "MISMATCH"
+    result["added_count"] = int(result["added_rows"]["_occurrences"].sum()) if not result["added_rows"].empty else 0
+    result["deleted_count"] = int(result["deleted_rows"]["_occurrences"].sum()) if not result["deleted_rows"].empty else 0
+    result["updated_count"] = 0
+    result["diff_count"] = result["added_count"] + result["deleted_count"] + result["updated_count"]
+
+    result["status"] = "MATCH" if (result["schema_match"] and result["diff_count"] == 0) else "MISMATCH"
     return result
 
 
 def _compare_keyed(df_prod: pd.DataFrame, df_ppe: pd.DataFrame, key_columns: list[str]) -> dict:
-    """Key column(s) known: match rows by key and report precise
-    column-level changes for keys present on both sides, plus rows whose
-    key exists on only one side. If a key repeats within a side (not
-    actually unique), those rows are compared as a mini multiset instead."""
+    """Key column(s) known: match rows by key. Keys present on only one side
+    become Added/Deleted rows; keys present on both sides with a differing
+    column become an Updated row. If a key repeats within a side (not
+    actually unique), those rows are compared as a mini multiset instead and
+    folded into Added/Deleted, with a separate warning table."""
     prod_cols = list(df_prod.columns)
     ppe_cols = list(df_ppe.columns)
     common_cols = [c for c in prod_cols if c in ppe_cols]
@@ -187,10 +217,12 @@ def _compare_keyed(df_prod: pd.DataFrame, df_ppe: pd.DataFrame, key_columns: lis
         )
 
     non_key_cols = [c for c in common_cols if c not in key_columns]
+    display_cols = list(key_columns) + non_key_cols
 
     result = {
         "mode": "keyed",
         "key_columns": list(key_columns),
+        "non_key_columns": non_key_cols,
         "schema_match": prod_cols == ppe_cols,
         "prod_only_columns": [c for c in prod_cols if c not in ppe_cols],
         "ppe_only_columns": [c for c in ppe_cols if c not in prod_cols],
@@ -210,24 +242,22 @@ def _compare_keyed(df_prod: pd.DataFrame, df_ppe: pd.DataFrame, key_columns: lis
     prod_keys = set(prod_groups)
     ppe_keys = set(ppe_groups)
     common_keys = prod_keys & ppe_keys
-    only_prod_keys = prod_keys - ppe_keys
-    only_ppe_keys = ppe_keys - prod_keys
+    only_prod_keys = prod_keys - ppe_keys  # deleted: key only in Prod
+    only_ppe_keys = ppe_keys - prod_keys   # added: key only in PPE
 
-    missing_in_ppe_idx = [i for k in only_prod_keys for i in prod_groups[k]]
-    missing_in_prod_idx = [i for k in only_ppe_keys for i in ppe_groups[k]]
-    result["missing_in_ppe"] = (
-        df_prod.iloc[missing_in_ppe_idx][common_cols].reset_index(drop=True)
-        if missing_in_ppe_idx else pd.DataFrame(columns=common_cols)
-    )
-    result["missing_in_prod"] = (
-        df_ppe.iloc[missing_in_prod_idx][common_cols].reset_index(drop=True)
-        if missing_in_prod_idx else pd.DataFrame(columns=common_cols)
-    )
+    deleted_idx = [i for k in only_prod_keys for i in prod_groups[k]]
+    added_idx = [i for k in only_ppe_keys for i in ppe_groups[k]]
+    deleted_df = (df_prod.iloc[deleted_idx][common_cols].reset_index(drop=True)
+                  if deleted_idx else pd.DataFrame(columns=common_cols))
+    added_df = (df_ppe.iloc[added_idx][common_cols].reset_index(drop=True)
+                if added_idx else pd.DataFrame(columns=common_cols))
+    deleted_df = _with_occurrences(deleted_df, common_cols)
+    added_df = _with_occurrences(added_df, common_cols)
 
-    column_mismatches = []
+    updated_rows = []
     duplicate_keys = []
-    dup_only_prod = []
-    dup_only_ppe = []
+    dup_deleted_records = []
+    dup_added_records = []
 
     for k in common_keys:
         p_idxs = prod_groups[k]
@@ -235,17 +265,18 @@ def _compare_keyed(df_prod: pd.DataFrame, df_ppe: pd.DataFrame, key_columns: lis
         if len(p_idxs) == 1 and len(e_idxs) == 1:
             row_p = df_prod.iloc[p_idxs[0]]
             row_e = df_ppe.iloc[e_idxs[0]]
-            for col in non_key_cols:
-                if not _values_equal(row_p[col], row_e[col]):
-                    rec = dict(zip(key_columns, k))
-                    rec["column"] = col
-                    rec["prod_value"] = row_p[col]
-                    rec["ppe_value"] = row_e[col]
-                    column_mismatches.append(rec)
+            changed_cols = [c for c in non_key_cols if not _values_equal(row_p[c], row_e[c])]
+            if changed_cols:
+                rec = {}
+                for c in key_columns:
+                    rec[c] = {"prod": row_p[c], "ppe": row_e[c], "changed": False}
+                for c in non_key_cols:
+                    rec[c] = {"prod": row_p[c], "ppe": row_e[c], "changed": c in changed_cols}
+                updated_rows.append(rec)
         else:
             # Key isn't actually unique on one or both sides -- fall back to
             # a mini multiset comparison of the non-key columns within this
-            # key's rows.
+            # key's rows, folded into Added/Deleted.
             duplicate_keys.append({**dict(zip(key_columns, k)), "prod_count": len(p_idxs), "ppe_count": len(e_idxs)})
             p_counter = Counter(_row_key(df_prod.iloc[i], non_key_cols) for i in p_idxs)
             e_counter = Counter(_row_key(df_ppe.iloc[i], non_key_cols) for i in e_idxs)
@@ -253,36 +284,31 @@ def _compare_keyed(df_prod: pd.DataFrame, df_ppe: pd.DataFrame, key_columns: lis
                 rec = dict(zip(key_columns, k))
                 rec.update(dict(zip(non_key_cols, valtuple)))
                 rec["_occurrences"] = cnt
-                dup_only_prod.append(rec)
+                dup_deleted_records.append(rec)
             for valtuple, cnt in (e_counter - p_counter).items():
                 rec = dict(zip(key_columns, k))
                 rec.update(dict(zip(non_key_cols, valtuple)))
                 rec["_occurrences"] = cnt
-                dup_only_ppe.append(rec)
+                dup_added_records.append(rec)
 
-    result["column_mismatches"] = pd.DataFrame(
-        column_mismatches, columns=list(key_columns) + ["column", "prod_value", "ppe_value"]
-    )
-    result["duplicate_keys"] = pd.DataFrame(
-        duplicate_keys, columns=list(key_columns) + ["prod_count", "ppe_count"]
-    )
-    result["duplicate_row_diffs_prod"] = pd.DataFrame(
-        dup_only_prod, columns=list(key_columns) + non_key_cols + ["_occurrences"]
-    )
-    result["duplicate_row_diffs_ppe"] = pd.DataFrame(
-        dup_only_ppe, columns=list(key_columns) + non_key_cols + ["_occurrences"]
-    )
+    dup_deleted_df = pd.DataFrame(dup_deleted_records, columns=common_cols + ["_occurrences"])
+    dup_added_df = pd.DataFrame(dup_added_records, columns=common_cols + ["_occurrences"])
 
-    result["diff_count"] = (
-        len(result["missing_in_ppe"])
-        + len(result["missing_in_prod"])
-        + len(result["column_mismatches"])
-        + (int(result["duplicate_row_diffs_prod"]["_occurrences"].sum()) if not result["duplicate_row_diffs_prod"].empty else 0)
-        + (int(result["duplicate_row_diffs_ppe"]["_occurrences"].sum()) if not result["duplicate_row_diffs_ppe"].empty else 0)
-    )
+    deleted_df = pd.concat([deleted_df, dup_deleted_df], ignore_index=True) if not dup_deleted_df.empty else deleted_df
+    added_df = pd.concat([added_df, dup_added_df], ignore_index=True) if not dup_added_df.empty else added_df
 
-    is_match = result["schema_match"] and result["diff_count"] == 0
-    result["status"] = "MATCH" if is_match else "MISMATCH"
+    # Reorder so key columns lead, for readability.
+    result["deleted_rows"] = deleted_df[display_cols + ["_occurrences"]] if not deleted_df.empty else deleted_df
+    result["added_rows"] = added_df[display_cols + ["_occurrences"]] if not added_df.empty else added_df
+    result["updated_rows"] = updated_rows
+    result["duplicate_keys"] = pd.DataFrame(duplicate_keys, columns=list(key_columns) + ["prod_count", "ppe_count"])
+
+    result["added_count"] = int(result["added_rows"]["_occurrences"].sum()) if not result["added_rows"].empty else 0
+    result["deleted_count"] = int(result["deleted_rows"]["_occurrences"].sum()) if not result["deleted_rows"].empty else 0
+    result["updated_count"] = len(updated_rows)
+    result["diff_count"] = result["added_count"] + result["deleted_count"] + result["updated_count"]
+
+    result["status"] = "MATCH" if (result["schema_match"] and result["diff_count"] == 0) else "MISMATCH"
     return result
 
 
@@ -363,105 +389,193 @@ def process_query_file(path: Path, prod_conn_str: str, ppe_conn_str: str, key_co
 
 
 # --------------------------------------------------------------------------
-# Report generation
+# Excel report -- one sheet, per-query rows collapsed into a native Excel
+# row group (outline). Only the summary row per query is visible until the
+# +/- in the row-header gutter is clicked to expand it.
 # --------------------------------------------------------------------------
 
 def generate_excel_report(results: list[dict], output_path: Path, prod_label: str, ppe_label: str):
     from openpyxl import Workbook
+    from openpyxl.cell.rich_text import CellRichText, TextBlock
+    from openpyxl.cell.text import InlineFont
     from openpyxl.styles import Font, PatternFill
     from openpyxl.utils.dataframe import dataframe_to_rows
 
-    wb = Workbook()
     header_fill = PatternFill(start_color="305496", end_color="305496", fill_type="solid")
     header_font = Font(color="FFFFFF", bold=True)
     mismatch_fill = PatternFill(start_color="FFC7CE", end_color="FFC7CE", fill_type="solid")
     match_fill = PatternFill(start_color="C6EFCE", end_color="C6EFCE", fill_type="solid")
     error_fill = PatternFill(start_color="FFEB9C", end_color="FFEB9C", fill_type="solid")
+    changed_cell_fill = PatternFill(start_color="FFF6D8", end_color="FFF6D8", fill_type="solid")
+    old_font = InlineFont(strike=True, color="B30000")
+    new_font = InlineFont(b=True, color="1A7A1A")
 
-    # --- Summary sheet ---
-    summary_ws = wb.active
-    summary_ws.title = "Summary"
+    def diff_rich_text(prod_val, ppe_val):
+        return CellRichText(
+            TextBlock(old_font, _fmt_value(prod_val)),
+            "  →  ",
+            TextBlock(new_font, _fmt_value(ppe_val)),
+        )
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Report"
+    ws.sheet_properties.outlinePr.summaryBelow = False  # group header sits ABOVE its (collapsible) detail rows
+    ws.sheet_view.showOutlineSymbols = True
+
+    def set_outline(row_idx, level, hidden=True):
+        rd = ws.row_dimensions[row_idx]
+        rd.outline_level = level
+        rd.hidden = hidden
+
+    ws.append([f"SQL Server {prod_label} vs {ppe_label} Comparison Report"])
+    ws.cell(row=ws.max_row, column=1).font = Font(bold=True, size=14)
+    ws.append([f"Generated: {dt.datetime.now().isoformat(timespec='seconds')}   |   "
+               f"Added = in {ppe_label}, not {prod_label}.  Updated = value changed (struck-through old → new).  "
+               f"Deleted = in {prod_label}, not {ppe_label}.   Click the +/- in the row gutter to expand a query."])
+    ws.append([])
+
     summary_headers = ["Query", "Status", "Mode", "Key Columns", f"{prod_label} Rows", f"{ppe_label} Rows",
-                        "Differences", "Error"]
-    summary_ws.append(summary_headers)
-    for cell in summary_ws[1]:
+                        "Added", "Updated", "Deleted", "Differences", "Error"]
+    ws.append(summary_headers)
+    for cell in ws[ws.max_row]:
         cell.fill = header_fill
         cell.font = header_font
 
-    for r in results:
-        if r.get("status") == "ERROR":
-            summary_ws.append([r["name"], "ERROR", "", "", "", "", "", r.get("error", "")])
-            fill = error_fill
-        else:
-            summary_ws.append([
-                r["name"], r["status"], r["mode"], ", ".join(r.get("key_columns") or []) or "(none)",
-                r["prod_row_count"], r["ppe_row_count"], r["diff_count"], "",
-            ])
-            fill = match_fill if r["status"] == "MATCH" else mismatch_fill
-        for cell in summary_ws[summary_ws.max_row]:
-            cell.fill = fill
-    for col_cells in summary_ws.columns:
-        length = max(len(str(c.value)) for c in col_cells if c.value is not None)
-        summary_ws.column_dimensions[col_cells[0].column_letter].width = min(max(length + 2, 10), 60)
-
-    def write_table(ws, title, df):
-        ws.append([title])
-        if df.empty:
+    def write_plain_table(df, level):
+        if df is None or df.empty:
             ws.append(["(none)"])
+            set_outline(ws.max_row, level)
             return
-        for row in dataframe_to_rows(df, index=False, header=True):
+        for i, row in enumerate(dataframe_to_rows(df, index=False, header=True)):
             ws.append(row)
-        header_row_idx = ws.max_row - len(df)
-        for cell in ws[header_row_idx]:
+            r = ws.max_row
+            set_outline(r, level)
+            if i == 0:
+                for cell in ws[r]:
+                    cell.fill = header_fill
+                    cell.font = header_font
+
+    def write_updated_table(updated_rows, key_columns, non_key_cols, level):
+        if not updated_rows:
+            ws.append(["(none)"])
+            set_outline(ws.max_row, level)
+            return
+        display_cols = list(key_columns) + list(non_key_cols)
+        ws.append(display_cols)
+        r = ws.max_row
+        set_outline(r, level)
+        for cell in ws[r]:
             cell.fill = header_fill
             cell.font = header_font
+        for rec in updated_rows:
+            ws.append([None] * len(display_cols))
+            r = ws.max_row
+            set_outline(r, level)
+            for ci, col in enumerate(display_cols, start=1):
+                info = rec[col]
+                c = ws.cell(row=r, column=ci)
+                if info["changed"]:
+                    c.value = diff_rich_text(info["prod"], info["ppe"])
+                    c.fill = changed_cell_fill
+                else:
+                    c.value = _fmt_value(info["prod"])
 
-    # --- Per-query sheets ---
+    def write_subsection_title(text, level):
+        ws.append([text])
+        set_outline(ws.max_row, level)
+        ws.cell(row=ws.max_row, column=1).font = Font(bold=True)
+
     for r in results:
-        sheet_name = r["name"][:31] or "query"
-        base_name, i = sheet_name, 1
-        while sheet_name in wb.sheetnames:  # openpyxl requires unique sheet names
-            suffix = f"_{i}"
-            sheet_name = base_name[: 31 - len(suffix)] + suffix
-            i += 1
-        ws = wb.create_sheet(sheet_name)
-
         if r.get("status") == "ERROR":
-            ws.append(["ERROR"])
-            ws.append([r.get("error", "")])
+            ws.append([r["name"], "ERROR", "", "", "", "", "", "", "", "", r.get("error", "")])
+            fill = error_fill
+            for cell in ws[ws.max_row]:
+                cell.fill = fill
+            ws.append([])
             continue
 
-        ws.append([f"{prod_label} rows: {r['prod_row_count']}   {ppe_label} rows: {r['ppe_row_count']}   "
-                   f"Mode: {r['mode']}   Status: {r['status']}"])
-        ws.append([])
+        ws.append([
+            r["name"], r["status"], r["mode"], ", ".join(r.get("key_columns") or []) or "(none)",
+            r["prod_row_count"], r["ppe_row_count"], r["added_count"], r["updated_count"], r["deleted_count"],
+            r["diff_count"], "",
+        ])
+        fill = match_fill if r["status"] == "MATCH" else mismatch_fill
+        for cell in ws[ws.max_row]:
+            cell.fill = fill
 
         if not r["schema_match"]:
-            ws.append(["Schema mismatch"])
-            ws.append([f"{prod_label}-only columns", ", ".join(r["prod_only_columns"]) or "(none)"])
-            ws.append([f"{ppe_label}-only columns", ", ".join(r["ppe_only_columns"]) or "(none)"])
-            ws.append([])
+            write_subsection_title(
+                f"Schema mismatch -- {prod_label}-only columns: {', '.join(r['prod_only_columns']) or '(none)'}; "
+                f"{ppe_label}-only columns: {', '.join(r['ppe_only_columns']) or '(none)'}", 1)
 
+        write_subsection_title(f"Added ({r['added_count']}) -- in {ppe_label}, not in {prod_label}", 1)
+        write_plain_table(r["added_rows"], 2)
+
+        write_subsection_title(f"Updated ({r['updated_count']})"
+                                + ("" if r["mode"] == "keyed" else " -- N/A (no key; changes appear as Added+Deleted pairs)"),
+                                1)
         if r["mode"] == "keyed":
-            write_table(ws, f"Rows with keys only in {prod_label} (missing from {ppe_label})", r["missing_in_ppe"])
-            ws.append([])
-            write_table(ws, f"Rows with keys only in {ppe_label} (missing from {prod_label})", r["missing_in_prod"])
-            ws.append([])
-            write_table(ws, "Column-level mismatches for matching keys", r["column_mismatches"])
-            if not r["duplicate_keys"].empty:
-                ws.append([])
-                write_table(ws, "Keys that are not unique (row counts per side)", r["duplicate_keys"])
-                ws.append([])
-                write_table(ws, f"Within duplicate keys: rows only in {prod_label}", r["duplicate_row_diffs_prod"])
-                ws.append([])
-                write_table(ws, f"Within duplicate keys: rows only in {ppe_label}", r["duplicate_row_diffs_ppe"])
+            write_updated_table(r["updated_rows"], r["key_columns"], r["non_key_columns"], 2)
         else:
-            write_table(ws, f"Rows only in {prod_label} (\"_occurrences\" = how many times this exact row appears)",
-                        r["rows_only_in_prod"])
-            ws.append([])
-            write_table(ws, f"Rows only in {ppe_label} (\"_occurrences\" = how many times this exact row appears)",
-                        r["rows_only_in_ppe"])
+            ws.append(["(none)"])
+            set_outline(ws.max_row, 2)
+
+        write_subsection_title(f"Deleted ({r['deleted_count']}) -- in {prod_label}, not in {ppe_label}", 1)
+        write_plain_table(r["deleted_rows"], 2)
+
+        if r["mode"] == "keyed" and not r["duplicate_keys"].empty:
+            write_subsection_title("Non-unique keys (row counts per side; extra rows folded into Added/Deleted above)", 1)
+            write_plain_table(r["duplicate_keys"], 2)
+
+        ws.append([])
+
+    def cell_len(value) -> int:
+        if value is None:
+            return 0
+        try:
+            return sum(len(str(getattr(part, "text", part))) for part in value)
+        except TypeError:
+            return len(str(value))
+
+    for col_cells in ws.columns:
+        length = max((cell_len(c.value) for c in col_cells), default=0)
+        ws.column_dimensions[col_cells[0].column_letter].width = min(max(length + 2, 10), 60)
 
     wb.save(output_path)
+
+
+# --------------------------------------------------------------------------
+# HTML report -- summary table only, visible on load. Clicking a query row
+# toggles its detail block below; Added/Updated/Deleted inside each block
+# are native <details> disclosure widgets.
+# --------------------------------------------------------------------------
+
+def _html_fmt(v) -> str:
+    if v is None or (isinstance(v, float) and pd.isna(v)) or pd.isna(v):
+        return "<span class='null-val'>NULL</span>"
+    return html.escape(str(v))
+
+
+def _updated_table_html(updated_rows, key_columns, non_key_cols) -> str:
+    if not updated_rows:
+        return "<p>(none)</p>"
+    display_cols = list(key_columns) + list(non_key_cols)
+    parts = ["<table><tr>"] + [f"<th>{html.escape(c)}</th>" for c in display_cols] + ["</tr>"]
+    for rec in updated_rows:
+        parts.append("<tr>")
+        for col in display_cols:
+            info = rec[col]
+            if info["changed"]:
+                parts.append(
+                    f"<td class='changed-cell'><span class='old-val'>{_html_fmt(info['prod'])}</span>"
+                    f"<span class='new-val'>{_html_fmt(info['ppe'])}</span></td>"
+                )
+            else:
+                parts.append(f"<td>{_html_fmt(info['prod'])}</td>")
+        parts.append("</tr>")
+    parts.append("</table>")
+    return "".join(parts)
 
 
 def generate_html_report(results: list[dict], output_path: Path, prod_label: str, ppe_label: str):
@@ -469,8 +583,7 @@ def generate_html_report(results: list[dict], output_path: Path, prod_label: str
     <style>
         body { font-family: -apple-system, Segoe UI, Arial, sans-serif; margin: 24px; color: #1a1a1a; }
         h1 { font-size: 20px; }
-        h2 { font-size: 16px; margin-top: 36px; border-bottom: 2px solid #305496; padding-bottom: 4px; }
-        h3 { font-size: 14px; margin-top: 20px; }
+        h2 { font-size: 16px; margin-top: 8px; }
         table { border-collapse: collapse; margin: 8px 0 16px 0; width: 100%; font-size: 13px; }
         th, td { border: 1px solid #ccc; padding: 4px 8px; text-align: left; }
         th { background: #305496; color: white; }
@@ -481,72 +594,109 @@ def generate_html_report(results: list[dict], output_path: Path, prod_label: str
         .meta { color: #555; font-size: 13px; }
         .summary-table td, .summary-table th { text-align: center; }
         .summary-table td:first-child, .summary-table th:first-child { text-align: left; }
+        .summary-row { cursor: pointer; }
+        .summary-row:hover { filter: brightness(0.94); }
+        .row-MATCH { background: #eaf7ea; }
+        .row-MISMATCH { background: #fdeaea; }
+        .row-ERROR { background: #fff6df; }
+        .detail-block { margin: 4px 0 28px 0; padding: 4px 18px 14px 18px; border: 1px solid #ddd;
+                         border-left: 4px solid #305496; border-radius: 4px; background: #fafafa; }
+        details { margin: 8px 0; }
+        details > summary { cursor: pointer; font-weight: 600; padding: 4px 0; }
+        .changed-cell { background: #FFF6D8; }
+        .old-val { color: #b30000; text-decoration: line-through; margin-right: 6px; }
+        .old-val::after { content: " \\2192 "; text-decoration: none; color: #555; }
+        .new-val { color: #1a7a1a; font-weight: 700; }
+        .null-val { color: #999; font-style: italic; }
     </style>
+    """
+    js = """
+    <script>
+    function toggleDetail(id) {
+        var el = document.getElementById(id);
+        if (!el) return;
+        el.style.display = (el.style.display === 'none' || el.style.display === '') ? 'block' : 'none';
+    }
+    </script>
     """
 
     html_parts = [
-        "<html><head><meta charset='utf-8'>", css, "</head><body>",
+        "<html><head><meta charset='utf-8'>", css, js, "</head><body>",
         f"<h1>SQL Server {prod_label} vs {ppe_label} Comparison Report</h1>",
-        f"<p class='meta'>Generated: {dt.datetime.now().isoformat(timespec='seconds')}</p>",
-        "<h2>Summary</h2>",
+        f"<p class='meta'>Generated: {dt.datetime.now().isoformat(timespec='seconds')}<br>"
+        f"<strong>Added</strong> = in {ppe_label}, not in {prod_label}. "
+        f"<strong>Updated</strong> = value changed (old value struck through → new value). "
+        f"<strong>Deleted</strong> = in {prod_label}, not in {ppe_label}. "
+        "Click a row below to expand its details.</p>",
         "<table class='summary-table'><tr><th>Query</th><th>Status</th><th>Mode</th><th>Key Columns</th>"
-        f"<th>{prod_label} Rows</th><th>{ppe_label} Rows</th><th>Differences</th><th>Error</th></tr>",
+        f"<th>{prod_label} Rows</th><th>{ppe_label} Rows</th><th>Added</th><th>Updated</th><th>Deleted</th><th>Error</th></tr>",
     ]
-    for r in results:
+
+    for i, r in enumerate(results):
+        detail_id = f"detail-{i}"
         if r.get("status") == "ERROR":
             html_parts.append(
-                f"<tr><td>{r['name']}</td><td class='status-ERROR'>ERROR</td>"
-                f"<td colspan='5'></td><td>{r.get('error','')}</td></tr>"
+                f"<tr class='row-ERROR'><td>{html.escape(r['name'])}</td><td class='status-ERROR'>ERROR</td>"
+                f"<td colspan='6'></td><td>{html.escape(r.get('error',''))}</td></tr>"
             )
-        else:
-            html_parts.append(
-                f"<tr><td>{r['name']}</td><td class='status-{r['status']}'>{r['status']}</td>"
-                f"<td>{r['mode']}</td><td>{', '.join(r.get('key_columns') or []) or '(none)'}</td>"
-                f"<td>{r['prod_row_count']}</td><td>{r['ppe_row_count']}</td>"
-                f"<td>{r['diff_count']}</td><td></td></tr>"
-            )
+            continue
+        status = r["status"]
+        html_parts.append(
+            f"<tr class='summary-row row-{status}' onclick=\"toggleDetail('{detail_id}')\">"
+            f"<td>{html.escape(r['name'])}</td><td class='status-{status}'>{status}</td>"
+            f"<td>{r['mode']}</td><td>{html.escape(', '.join(r.get('key_columns') or []) or '(none)')}</td>"
+            f"<td>{r['prod_row_count']}</td><td>{r['ppe_row_count']}</td>"
+            f"<td>{r['added_count']}</td><td>{r['updated_count']}</td><td>{r['deleted_count']}</td><td></td></tr>"
+        )
     html_parts.append("</table>")
 
-    def add_table(title, df, note=""):
-        html_parts.append(f"<h3>{title}</h3>" + (f"<p class='meta'>{note}</p>" if note else ""))
-        if df.empty:
-            html_parts.append("<p>(none)</p>")
-        else:
-            html_parts.append(df.to_html(index=False, escape=True))
-
-    for r in results:
-        html_parts.append(f"<h2>{r['name']}</h2>")
+    for i, r in enumerate(results):
         if r.get("status") == "ERROR":
-            html_parts.append(f"<p class='status-ERROR'>ERROR: {r.get('error','')}</p>")
             continue
-
+        detail_id = f"detail-{i}"
+        html_parts.append(f"<div id='{detail_id}' class='detail-block' style='display:none'>")
+        html_parts.append(f"<h2>{html.escape(r['name'])}</h2>")
         html_parts.append(
             f"<p class='meta'>{prod_label} rows: {r['prod_row_count']} &nbsp;|&nbsp; "
-            f"{ppe_label} rows: {r['ppe_row_count']} &nbsp;|&nbsp; "
-            f"Mode: {r['mode']} &nbsp;|&nbsp; "
+            f"{ppe_label} rows: {r['ppe_row_count']} &nbsp;|&nbsp; Mode: {r['mode']} &nbsp;|&nbsp; "
             f"Status: <span class='status-{r['status']}'>{r['status']}</span></p>"
         )
-
         if not r["schema_match"]:
             html_parts.append(
                 f"<p><strong>Schema mismatch.</strong> "
-                f"{prod_label}-only columns: {', '.join(r['prod_only_columns']) or '(none)'} &nbsp;|&nbsp; "
-                f"{ppe_label}-only columns: {', '.join(r['ppe_only_columns']) or '(none)'}</p>"
+                f"{prod_label}-only columns: {html.escape(', '.join(r['prod_only_columns']) or '(none)')} &nbsp;|&nbsp; "
+                f"{ppe_label}-only columns: {html.escape(', '.join(r['ppe_only_columns']) or '(none)')}</p>"
             )
 
+        html_parts.append(f"<details open><summary>Added ({r['added_count']}) "
+                           f"— in {ppe_label}, not in {prod_label}</summary>")
+        html_parts.append(r["added_rows"].to_html(index=False, escape=True) if not r["added_rows"].empty else "<p>(none)</p>")
+        html_parts.append("</details>")
+
         if r["mode"] == "keyed":
-            add_table(f"Rows with keys only in {prod_label} (missing from {ppe_label})", r["missing_in_ppe"])
-            add_table(f"Rows with keys only in {ppe_label} (missing from {prod_label})", r["missing_in_prod"])
-            add_table("Column-level mismatches for matching keys", r["column_mismatches"])
-            if not r["duplicate_keys"].empty:
-                add_table("Keys that are not unique (row counts per side)", r["duplicate_keys"])
-                add_table(f"Within duplicate keys: rows only in {prod_label}", r["duplicate_row_diffs_prod"])
-                add_table(f"Within duplicate keys: rows only in {ppe_label}", r["duplicate_row_diffs_ppe"])
+            html_parts.append(f"<details open><summary>Updated ({r['updated_count']})</summary>")
+            html_parts.append(_updated_table_html(r["updated_rows"], r["key_columns"], r["non_key_columns"]))
+            html_parts.append("</details>")
         else:
-            add_table(f"Rows only in {prod_label}", r["rows_only_in_prod"],
-                      note="_occurrences = how many times this exact row appears")
-            add_table(f"Rows only in {ppe_label}", r["rows_only_in_ppe"],
-                      note="_occurrences = how many times this exact row appears")
+            html_parts.append(
+                "<details><summary>Updated — N/A</summary>"
+                "<p class='meta'>No key specified for this query, so a changed value can't be distinguished "
+                "from an add+delete pair. Add a key (keys.json or --key) for precise Updated diffs.</p></details>"
+            )
+
+        html_parts.append(f"<details open><summary>Deleted ({r['deleted_count']}) "
+                           f"— in {prod_label}, not in {ppe_label}</summary>")
+        html_parts.append(r["deleted_rows"].to_html(index=False, escape=True) if not r["deleted_rows"].empty else "<p>(none)</p>")
+        html_parts.append("</details>")
+
+        if r["mode"] == "keyed" and not r["duplicate_keys"].empty:
+            html_parts.append("<details><summary>Non-unique keys "
+                               f"({len(r['duplicate_keys'])}) — row counts per side; "
+                               "extra rows are folded into Added/Deleted above</summary>")
+            html_parts.append(r["duplicate_keys"].to_html(index=False, escape=True))
+            html_parts.append("</details>")
+
+        html_parts.append("</div>")
 
     html_parts.append("</body></html>")
     output_path.write_text("\n".join(html_parts))
