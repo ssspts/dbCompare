@@ -840,18 +840,43 @@ def apply_manual_validation(result: dict, query_name: str, manual_review: dict[s
 # Query discovery / execution
 # --------------------------------------------------------------------------
 
-def discover_query_files(queries_dir: Path, single_file: str | None) -> list[Path]:
+def _category_for(path: Path, queries_dir: Path) -> str:
+    """A query's category for report grouping: the name of its immediate
+    subfolder under queries_dir, or "" if it sits directly in queries_dir
+    (or outside it entirely, e.g. an absolute --file path elsewhere)."""
+    try:
+        rel_parts = path.resolve().relative_to(queries_dir.resolve()).parts
+    except ValueError:
+        return ""
+    return rel_parts[0] if len(rel_parts) > 1 else ""
+
+
+def discover_query_files(queries_dir: Path, single_file: str | None) -> list[tuple[str, Path]]:
+    """Returns (category, path) pairs -- category is the query's immediate
+    subfolder under queries_dir ("" for queries directly in queries_dir),
+    used to group related queries into their own report table. Queries
+    directly in queries_dir are listed first, then each subfolder's queries
+    (alphabetically within each group)."""
     if single_file:
         p = Path(single_file)
         if not p.is_absolute() and not p.exists():
             p = queries_dir / single_file
         if not p.exists():
             raise FileNotFoundError(f"SQL file not found: {single_file}")
-        return [p]
+        return [(_category_for(p, queries_dir), p)]
 
     if not queries_dir.exists():
         raise FileNotFoundError(f"Queries directory not found: {queries_dir}")
-    return sorted(queries_dir.glob("*.sql"))
+
+    by_category: dict[str, list[Path]] = {}
+    for p in queries_dir.rglob("*.sql"):
+        by_category.setdefault(_category_for(p, queries_dir), []).append(p)
+
+    pairs: list[tuple[str, Path]] = []
+    for category in sorted(by_category, key=lambda c: (c != "", c)):
+        for p in sorted(by_category[category]):
+            pairs.append((category, p))
+    return pairs
 
 
 def process_query_file(path: Path, prod_conn_str: str, ppe_conn_str: str, key_columns: list[str] | None = None,
@@ -1134,7 +1159,20 @@ def generate_excel_report(results: list[dict], output_path: Path, prod_label: st
 
     all_query_ranges = []
 
+    # A query's category (its immediate subfolder under queries_dir, set in main()) gets its own bold title row
+    # separating it from the next category's queries -- only when more than one category is actually in play,
+    # so a plain queries_dir/ with no subfolders looks exactly as it did before this existed.
+    multi_category = len({r.get("category", "") for r in results}) > 1
+    current_category = object()  # sentinel that can't equal any real category string, forces the first heading
+
     for r in results:
+        category = r.get("category", "")
+        if multi_category and category != current_category:
+            current_category = category
+            ws.append([category or "Uncategorized"])
+            ws.cell(row=ws.max_row, column=1).font = Font(bold=True, size=13, color="305496")
+            ws.append([])
+
         if r.get("status") == "ERROR":
             ws.append([r["name"], "ERROR", "", "", "", "", "", "", "", "", "", "", r.get("error", "")])
             fill = error_fill
@@ -1505,7 +1543,8 @@ def generate_html_report(results: list[dict], output_path: Path, prod_label: str
         .bulk-toolbar button:hover { background: #eef2fa; }
         .bulk-toolbar-query { padding: 8px 10px; background: #eef2fa; border-radius: 4px; }
         .select-cell { text-align: center; }
-        #reviewed-col { white-space: nowrap; }
+        .reviewed-col { white-space: nowrap; }
+        .category-heading { margin: 26px 0 6px 0; padding-bottom: 4px; border-bottom: 2px solid #305496; }
     </style>
     """
     js = """
@@ -1740,160 +1779,177 @@ def generate_html_report(results: list[dict], output_path: Path, prod_label: str
             html_parts.append(cr["unmatched_df"].to_html(index=False, escape=True))
             html_parts.append("</details>")
 
-    html_parts.append(
-        "<table class='summary-table'><tr><th>Query</th><th>Status</th><th>Mode</th><th>Key Columns</th>"
+    # Group by category (the query's immediate subfolder under queries_dir, set in main()) so related queries
+    # share one table, and so a row's detail block renders right after ITS OWN table -- not after every table
+    # in the report. Results already arrive pre-grouped by category (discover_query_files groups queries before
+    # main()'s loop runs them), so a simple first-seen grouping here reconstructs contiguous category blocks.
+    categories: dict[str, list[int]] = {}
+    for i, r in enumerate(results):
+        categories.setdefault(r.get("category", ""), []).append(i)
+    multi_category = len(categories) > 1
+
+    summary_header = (
+        "<tr><th>Query</th><th>Status</th><th>Mode</th><th>Key Columns</th>"
         f"<th>{prod_label} Rows</th><th>{ppe_label} Rows</th><th>Added</th><th>Updated</th><th>Deleted</th>"
-        "<th>Validation</th><th id='reviewed-col'>Reviewed</th><th>Error</th></tr>"
+        "<th>Validation</th><th class='reviewed-col'>Reviewed</th><th>Error</th></tr>"
     )
 
-    for i, r in enumerate(results):
-        detail_id = f"detail-{i}"
-        if r.get("status") == "ERROR":
+    for category, indices in categories.items():
+        if multi_category:
+            heading = category or "Uncategorized"
+            html_parts.append(f"<h2 class='category-heading'>{html.escape(heading)}</h2>")
+        html_parts.append(f"<table class='summary-table'>{summary_header}")
+
+        for i in indices:
+            r = results[i]
+            detail_id = f"detail-{i}"
+            if r.get("status") == "ERROR":
+                html_parts.append(
+                    f"<tr class='row-ERROR'><td>{html.escape(r['name'])}</td><td class='status-ERROR'>ERROR</td>"
+                    f"<td colspan='9'></td><td>{html.escape(r.get('error',''))}</td></tr>"
+                )
+                continue
+            status = r["status"]
+            auto_checked = r.get("validation_checked", False)
+            reviewed_n = r.get("query_validated_item_count", 0)
+            reviewed_total = r.get("query_diff_item_count", 0)
+            failed_n = r.get("query_failed_item_count", 0)
+            pending_n = reviewed_total - reviewed_n - failed_n
+            if auto_checked:
+                # Automatic Expected/Unexpected classification (expectations.json / changed-rows table) ran for
+                # this query -- that's an independent signal from manual review, so its text always wins here.
+                vstatus = r.get("validation_status", "Not checked")
+                vclass = "validation-ok" if vstatus == "All validated" else "validation-issue"
+            elif reviewed_total > 0 and pending_n == 0 and failed_n > 0:
+                vstatus = f"Check Complete — {failed_n} Failed"
+                vclass = "validation-issue"
+            elif reviewed_total > 0 and pending_n == 0:
+                # No automatic check configured, but every diff item has been manually reviewed -- "Not checked"
+                # would wrongly read as "nobody looked at this", so say so explicitly instead.
+                vstatus = "Check Complete"
+                vclass = "validation-ok"
+            elif failed_n > 0:
+                vstatus = f"{failed_n} Failed, {pending_n} Pending"
+                vclass = "validation-issue"
+            else:
+                vstatus = "Not checked"
+                vclass = "validation-none"
+            row_cls = f"summary-row row-{status}"
+            if reviewed_total > 0:
+                row_cls += " has-diffs"
+            if r.get("query_fully_validated"):
+                row_cls += " query-validated"
+            if r.get("query_has_failures"):
+                row_cls += " query-has-failures"
+            reviewed_text = f"{reviewed_n} / {reviewed_total}" + (f" ({failed_n} failed)" if failed_n else "")
             html_parts.append(
-                f"<tr class='row-ERROR'><td>{html.escape(r['name'])}</td><td class='status-ERROR'>ERROR</td>"
-                f"<td colspan='9'></td><td>{html.escape(r.get('error',''))}</td></tr>"
+                f"<tr id='summary-row-{i}' class='{row_cls}' onclick=\"toggleDetail('{detail_id}')\">"
+                f"<td>{html.escape(r['name'])}</td><td class='status-{status}'><span class='status-text'>{status}</span></td>"
+                f"<td>{r['mode']}</td><td>{html.escape(', '.join(r.get('key_columns') or []) or '(none)')}</td>"
+                f"<td>{r['prod_row_count']}</td><td>{r['ppe_row_count']}</td>"
+                f"<td>{r['added_count']}</td><td>{r['updated_count']}</td><td>{r['deleted_count']}</td>"
+                f"<td id='validation-{i}' class='{vclass}' data-auto-checked='{1 if auto_checked else 0}'>"
+                f"{html.escape(vstatus)}</td>"
+                f"<td id='reviewed-{i}'>{html.escape(reviewed_text)}</td><td></td></tr>"
             )
-            continue
-        status = r["status"]
-        auto_checked = r.get("validation_checked", False)
-        reviewed_n = r.get("query_validated_item_count", 0)
-        reviewed_total = r.get("query_diff_item_count", 0)
-        failed_n = r.get("query_failed_item_count", 0)
-        pending_n = reviewed_total - reviewed_n - failed_n
-        if auto_checked:
-            # Automatic Expected/Unexpected classification (expectations.json / changed-rows table) ran for
-            # this query -- that's an independent signal from manual review, so its text always wins here.
-            vstatus = r.get("validation_status", "Not checked")
-            vclass = "validation-ok" if vstatus == "All validated" else "validation-issue"
-        elif reviewed_total > 0 and pending_n == 0 and failed_n > 0:
-            vstatus = f"Check Complete — {failed_n} Failed"
-            vclass = "validation-issue"
-        elif reviewed_total > 0 and pending_n == 0:
-            # No automatic check configured, but every diff item has been manually reviewed -- "Not checked"
-            # would wrongly read as "nobody looked at this", so say so explicitly instead.
-            vstatus = "Check Complete"
-            vclass = "validation-ok"
-        elif failed_n > 0:
-            vstatus = f"{failed_n} Failed, {pending_n} Pending"
-            vclass = "validation-issue"
-        else:
-            vstatus = "Not checked"
-            vclass = "validation-none"
-        row_cls = f"summary-row row-{status}"
-        if reviewed_total > 0:
-            row_cls += " has-diffs"
-        if r.get("query_fully_validated"):
-            row_cls += " query-validated"
-        if r.get("query_has_failures"):
-            row_cls += " query-has-failures"
-        reviewed_text = f"{reviewed_n} / {reviewed_total}" + (f" ({failed_n} failed)" if failed_n else "")
-        html_parts.append(
-            f"<tr id='summary-row-{i}' class='{row_cls}' onclick=\"toggleDetail('{detail_id}')\">"
-            f"<td>{html.escape(r['name'])}</td><td class='status-{status}'><span class='status-text'>{status}</span></td>"
-            f"<td>{r['mode']}</td><td>{html.escape(', '.join(r.get('key_columns') or []) or '(none)')}</td>"
-            f"<td>{r['prod_row_count']}</td><td>{r['ppe_row_count']}</td>"
-            f"<td>{r['added_count']}</td><td>{r['updated_count']}</td><td>{r['deleted_count']}</td>"
-            f"<td id='validation-{i}' class='{vclass}' data-auto-checked='{1 if auto_checked else 0}'>"
-            f"{html.escape(vstatus)}</td>"
-            f"<td id='reviewed-{i}'>{html.escape(reviewed_text)}</td><td></td></tr>"
-        )
-    html_parts.append("</table>")
+        html_parts.append("</table>")
 
-    for i, r in enumerate(results):
-        if r.get("status") == "ERROR":
-            continue
-        detail_id = f"detail-{i}"
-        id_columns = _local_columns_for_mapping(r)
-        sv = r.get("section_status", {})
-        html_parts.append(
-            f"<div id='{detail_id}' class='detail-block' data-index='{i}' "
-            f"data-query='{html.escape(r['name'])}' style='display:none'>"
-        )
-        html_parts.append(f"<h2>{html.escape(r['name'])}</h2>")
-        html_parts.append(
-            f"<p class='meta'>{prod_label} rows: {r['prod_row_count']} &nbsp;|&nbsp; "
-            f"{ppe_label} rows: {r['ppe_row_count']} &nbsp;|&nbsp; Mode: {r['mode']} &nbsp;|&nbsp; "
-            f"Status: <span class='status-{r['status']}'>{r['status']}</span></p>"
-        )
-        if r.get("params"):
-            html_parts.append(f"<p class='meta'>Parameters: <strong>{html.escape(_param_label(r['params']))}</strong></p>")
-        if r.get("sql"):
+        for i in indices:
+            r = results[i]
+            if r.get("status") == "ERROR":
+                continue
+            detail_id = f"detail-{i}"
+            id_columns = _local_columns_for_mapping(r)
+            sv = r.get("section_status", {})
             html_parts.append(
-                "<details class='sql-details'><summary>Query"
-                + (" (as run, with parameters substituted)" if r.get("params") else "")
-                + f"</summary><pre class='sql-block'>{html.escape(r['sql'])}</pre></details>"
+                f"<div id='{detail_id}' class='detail-block' data-index='{i}' "
+                f"data-query='{html.escape(r['name'])}' style='display:none'>"
             )
-        if not r["schema_match"]:
+            html_parts.append(f"<h2>{html.escape(r['name'])}</h2>")
             html_parts.append(
-                f"<p><strong>Schema mismatch.</strong> "
-                f"{prod_label}-only columns: {html.escape(', '.join(r['prod_only_columns']) or '(none)')} &nbsp;|&nbsp; "
-                f"{ppe_label}-only columns: {html.escape(', '.join(r['ppe_only_columns']) or '(none)')}</p>"
+                f"<p class='meta'>{prod_label} rows: {r['prod_row_count']} &nbsp;|&nbsp; "
+                f"{ppe_label} rows: {r['ppe_row_count']} &nbsp;|&nbsp; Mode: {r['mode']} &nbsp;|&nbsp; "
+                f"Status: <span class='status-{r['status']}'>{r['status']}</span></p>"
             )
-        if r.get("validation_checked"):
-            vstatus2 = r.get("validation_status", "Not checked")
-            vclass2 = ("validation-ok" if vstatus2 == "All validated"
-                       else "validation-none" if vstatus2 == "Not checked" else "validation-issue")
-            html_parts.append(f"<p class='meta'>Validation: <span class='{vclass2}'>{html.escape(vstatus2)}</span> "
-                               "— rows/cells below are tagged Expected (green) or Unexpected (red); "
-                               "hover a changed cell for the reason.</p>")
+            if r.get("params"):
+                html_parts.append(f"<p class='meta'>Parameters: <strong>{html.escape(_param_label(r['params']))}</strong></p>")
+            if r.get("sql"):
+                html_parts.append(
+                    "<details class='sql-details'><summary>Query"
+                    + (" (as run, with parameters substituted)" if r.get("params") else "")
+                    + f"</summary><pre class='sql-block'>{html.escape(r['sql'])}</pre></details>"
+                )
+            if not r["schema_match"]:
+                html_parts.append(
+                    f"<p><strong>Schema mismatch.</strong> "
+                    f"{prod_label}-only columns: {html.escape(', '.join(r['prod_only_columns']) or '(none)')} &nbsp;|&nbsp; "
+                    f"{ppe_label}-only columns: {html.escape(', '.join(r['ppe_only_columns']) or '(none)')}</p>"
+                )
+            if r.get("validation_checked"):
+                vstatus2 = r.get("validation_status", "Not checked")
+                vclass2 = ("validation-ok" if vstatus2 == "All validated"
+                           else "validation-none" if vstatus2 == "Not checked" else "validation-issue")
+                html_parts.append(f"<p class='meta'>Validation: <span class='{vclass2}'>{html.escape(vstatus2)}</span> "
+                                   "— rows/cells below are tagged Expected (green) or Unexpected (red); "
+                                   "hover a changed cell for the reason.</p>")
 
-        if not locked and r.get("query_diff_item_count", 0) > 0:
-            html_parts.append(_bulk_toolbar_html(detail_id, "bulk-toolbar-query", "Bulk (this query):"))
+            if not locked and r.get("query_diff_item_count", 0) > 0:
+                html_parts.append(_bulk_toolbar_html(detail_id, "bulk-toolbar-query", "Bulk (this query):"))
 
-        def section_cls(name):
-            s = sv.get(name)
-            if s == "validated":
-                return "section-details section-ok"
-            if s == "failed":
-                return "section-details section-failed"
-            return "section-details"
+            def section_cls(name):
+                s = sv.get(name)
+                if s == "validated":
+                    return "section-details section-ok"
+                if s == "failed":
+                    return "section-details section-failed"
+                return "section-details"
 
-        html_parts.append(f"<details id='details-{i}-added' class='{section_cls('added')}' data-section='added'>"
-                           f"<summary>Added ({r['added_count']}) "
-                           f"— in {ppe_label}, not in {prod_label}</summary>")
-        if not locked and r.get("added_count", 0) > 0:
-            html_parts.append(_bulk_toolbar_html(f"details-{i}-added", label="Bulk (this section):"))
-        html_parts.append(_plain_table_html(r["added_rows"], r["name"], "added", id_columns, locked))
-        html_parts.append("</details>")
-
-        if r["mode"] == "keyed":
-            html_parts.append(f"<details id='details-{i}-updated' class='{section_cls('updated')}' "
-                               f"data-section='updated'><summary>Updated ({r['updated_count']})</summary>")
-            if not locked and r.get("updated_count", 0) > 0:
-                html_parts.append(_bulk_toolbar_html(f"details-{i}-updated", label="Bulk (this section):"))
-            html_parts.append(_updated_table_html(r["updated_rows"], r["key_columns"], r["non_key_columns"],
-                                                   r.get("updated_manual_status"), r["name"], id_columns, locked))
-            html_parts.append("</details>")
-        else:
-            html_parts.append(
-                "<details><summary>Updated — N/A</summary>"
-                "<p class='meta'>No key specified for this query, so a changed value can't be distinguished "
-                "from an add+delete pair. Add a key (keys.json or --key) for precise Updated diffs.</p></details>"
-            )
-
-        html_parts.append(f"<details id='details-{i}-deleted' class='{section_cls('deleted')}' "
-                           f"data-section='deleted'><summary>Deleted ({r['deleted_count']}) "
-                           f"— in {prod_label}, not in {ppe_label}</summary>")
-        if not locked and r.get("deleted_count", 0) > 0:
-            html_parts.append(_bulk_toolbar_html(f"details-{i}-deleted", label="Bulk (this section):"))
-        html_parts.append(_plain_table_html(r["deleted_rows"], r["name"], "deleted", id_columns, locked))
-        html_parts.append("</details>")
-
-        if r["mode"] == "keyed" and not r["duplicate_keys"].empty:
-            html_parts.append("<details><summary>Non-unique keys "
-                               f"({len(r['duplicate_keys'])}) — row counts per side; "
-                               "extra rows are folded into Added/Deleted above</summary>")
-            html_parts.append(r["duplicate_keys"].to_html(index=False, escape=True))
+            html_parts.append(f"<details id='details-{i}-added' class='{section_cls('added')}' data-section='added'>"
+                               f"<summary>Added ({r['added_count']}) "
+                               f"— in {ppe_label}, not in {prod_label}</summary>")
+            if not locked and r.get("added_count", 0) > 0:
+                html_parts.append(_bulk_toolbar_html(f"details-{i}-added", label="Bulk (this section):"))
+            html_parts.append(_plain_table_html(r["added_rows"], r["name"], "added", id_columns, locked))
             html_parts.append("</details>")
 
-        if r.get("missing_expectations"):
-            html_parts.append(f"<details><summary>Missing expected changes "
-                               f"({len(r['missing_expectations'])}) — listed in the requirement but not "
-                               "observed in this diff</summary>")
-            html_parts.append(_missing_expectations_html(r["missing_expectations"]))
+            if r["mode"] == "keyed":
+                html_parts.append(f"<details id='details-{i}-updated' class='{section_cls('updated')}' "
+                                   f"data-section='updated'><summary>Updated ({r['updated_count']})</summary>")
+                if not locked and r.get("updated_count", 0) > 0:
+                    html_parts.append(_bulk_toolbar_html(f"details-{i}-updated", label="Bulk (this section):"))
+                html_parts.append(_updated_table_html(r["updated_rows"], r["key_columns"], r["non_key_columns"],
+                                                       r.get("updated_manual_status"), r["name"], id_columns, locked))
+                html_parts.append("</details>")
+            else:
+                html_parts.append(
+                    "<details><summary>Updated — N/A</summary>"
+                    "<p class='meta'>No key specified for this query, so a changed value can't be distinguished "
+                    "from an add+delete pair. Add a key (keys.json or --key) for precise Updated diffs.</p></details>"
+                )
+
+            html_parts.append(f"<details id='details-{i}-deleted' class='{section_cls('deleted')}' "
+                               f"data-section='deleted'><summary>Deleted ({r['deleted_count']}) "
+                               f"— in {prod_label}, not in {ppe_label}</summary>")
+            if not locked and r.get("deleted_count", 0) > 0:
+                html_parts.append(_bulk_toolbar_html(f"details-{i}-deleted", label="Bulk (this section):"))
+            html_parts.append(_plain_table_html(r["deleted_rows"], r["name"], "deleted", id_columns, locked))
             html_parts.append("</details>")
 
-        html_parts.append("</div>")
+            if r["mode"] == "keyed" and not r["duplicate_keys"].empty:
+                html_parts.append("<details><summary>Non-unique keys "
+                                   f"({len(r['duplicate_keys'])}) — row counts per side; "
+                                   "extra rows are folded into Added/Deleted above</summary>")
+                html_parts.append(r["duplicate_keys"].to_html(index=False, escape=True))
+                html_parts.append("</details>")
+
+            if r.get("missing_expectations"):
+                html_parts.append(f"<details><summary>Missing expected changes "
+                                   f"({len(r['missing_expectations'])}) — listed in the requirement but not "
+                                   "observed in this diff</summary>")
+                html_parts.append(_missing_expectations_html(r["missing_expectations"]))
+                html_parts.append("</details>")
+
+            html_parts.append("</div>")
 
     html_parts.append("</body></html>")
     output_path.write_text("\n".join(html_parts), encoding="utf-8")
@@ -2085,7 +2141,7 @@ def main():
     print(f"Running {len(query_files)} quer{'y' if len(query_files)==1 else 'ies'} against {prod_label} and {ppe_label}...")
 
     results = []
-    for path in query_files:
+    for category, path in query_files:
         query_cfg = keys_config.get(path.stem, {})
         key_columns = cli_key_columns if (args.file and cli_key_columns) else query_cfg.get("key")
         changed_rows_map = cli_changed_rows_map if (args.file and cli_changed_rows_map) else query_cfg.get("changed_rows_map")
@@ -2101,6 +2157,7 @@ def main():
             label += f" (checking {len(expectations)} expectation(s))" if expectations else ""
             label += " (checking changed-rows table)" if changed_rows_df is not None else ""
             label += f" (params: {_param_label(params)})" if params else ""
+            label += f" [{category}]" if category else ""
             print(f"  - {display_name}{label}")
             try:
                 entry = process_query_file(path, prod_conn_str, ppe_conn_str, key_columns, expectations,
@@ -2108,6 +2165,7 @@ def main():
                                             changed_rows_matched_tracker, manual_review, params, display_name)
             except Exception:
                 entry = {"name": display_name, "file": str(path), "status": "ERROR", "error": traceback.format_exc()}
+            entry["category"] = category
             results.append(entry)
             print(f"    -> {entry.get('status')}")
 
