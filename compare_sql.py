@@ -503,7 +503,8 @@ def _local_columns_for_mapping(result: dict) -> list[str]:
     for name in ("added_rows", "deleted_rows"):
         df = result.get(name)
         if df is not None and len(df.columns):
-            return [c for c in df.columns if c not in ("_occurrences", "_validation", "_reason", "_manual_validated")]
+            return [c for c in df.columns
+                    if c not in ("_occurrences", "_validation", "_reason", "_manual_status", "_manual_validated")]
     return []
 
 
@@ -671,58 +672,83 @@ def _diff_row_id(query_name: str, section: str, id_columns: list[str], values: d
     """Deterministic ID for one diff row, stable across report re-runs as
     long as the underlying row's identifying values don't change. Used to
     match a row to a previously-saved validated.json entry, and as the
-    HTML checkbox's data-id for export."""
+    HTML Reviewed dropdown's data-id for export."""
     parts = "&".join(f"{c}={_fmt_value(values.get(c))}" for c in id_columns)
     return f"{query_name}::{section}::{parts}"
 
 
-def load_validated(path: Path) -> set[str]:
+def load_validated(path: Path) -> dict[str, set[str]]:
     """Load a validated.json file (as exported by the HTML report's "Save
-    validation" button): {"validated_ids": ["query::section::k=v", ...]}."""
+    validation" button): {"validated_ids": [...], "failed_ids": [...]}
+    (each a "query::section::k=v" id). A row absent from both is "pending"
+    -- not yet reviewed, as distinct from "failed" (reviewed and rejected)."""
     raw = json.loads(path.read_text(encoding="utf-8"))
-    return set(raw.get("validated_ids", []))
+    return {"validated": set(raw.get("validated_ids", [])), "failed": set(raw.get("failed_ids", []))}
 
 
-def apply_manual_validation(result: dict, query_name: str, validated_ids: set[str] | None) -> None:
-    """Tag each Added/Deleted row and each Updated row with whether a human
-    has manually signed off on it (looked up by _diff_row_id in
-    `validated_ids`), and roll that up to a per-section and per-query
-    "fully validated" flag."""
-    validated_ids = validated_ids or set()
+def apply_manual_validation(result: dict, query_name: str, manual_review: dict[str, set[str]] | None) -> None:
+    """Tag each Added/Deleted row and each Updated row with its manual review
+    status -- "pending" (default), "validated", or "failed" (looked up by
+    _diff_row_id in `manual_review`'s "validated"/"failed" id sets) -- and
+    roll that up to a per-section and per-query status."""
+    validated_ids = (manual_review or {}).get("validated", set())
+    failed_ids = (manual_review or {}).get("failed", set())
     id_columns = _local_columns_for_mapping(result)
+
+    def status_for(row_id: str) -> str:
+        if row_id in failed_ids:
+            return "failed"
+        if row_id in validated_ids:
+            return "validated"
+        return "pending"
 
     added_df = result["added_rows"]
     deleted_df = result["deleted_rows"]
     for df, section in ((added_df, "added"), (deleted_df, "deleted")):
         if df.empty:
-            df["_manual_validated"] = pd.Series(dtype=bool)
+            df["_manual_status"] = pd.Series(dtype=object)
             continue
-        df["_manual_validated"] = [
-            _diff_row_id(query_name, section, id_columns, df.loc[i].to_dict()) in validated_ids
+        df["_manual_status"] = [
+            status_for(_diff_row_id(query_name, section, id_columns, df.loc[i].to_dict()))
             for i in df.index
         ]
 
-    updated_flags = []
+    updated_statuses = []
     for rec in result["updated_rows"]:
         values = {c: rec[c]["prod"] for c in id_columns if c in rec}
-        updated_flags.append(_diff_row_id(query_name, "updated", id_columns, values) in validated_ids)
-    result["updated_manual_validated"] = updated_flags
+        updated_statuses.append(status_for(_diff_row_id(query_name, "updated", id_columns, values)))
+    result["updated_manual_status"] = updated_statuses
 
-    def section_validated(df, flags=None):
-        if flags is not None:
-            return all(flags) if flags else True  # empty section counts as trivially validated
-        return bool(df.empty or df["_manual_validated"].all())
+    def counts(statuses) -> tuple[int, int, int]:
+        total = len(statuses)
+        validated = sum(1 for s in statuses if s == "validated")
+        failed = sum(1 for s in statuses if s == "failed")
+        return total, validated, failed
 
-    result["section_validated"] = {
-        "added": section_validated(added_df),
-        "updated": section_validated(None, updated_flags),
-        "deleted": section_validated(deleted_df),
+    a_total, a_val, a_fail = counts(list(added_df["_manual_status"]) if not added_df.empty else [])
+    d_total, d_val, d_fail = counts(list(deleted_df["_manual_status"]) if not deleted_df.empty else [])
+    u_total, u_val, u_fail = counts(updated_statuses)
+
+    def section_status(total, validated, failed) -> str:
+        if total == 0:
+            return "validated"  # empty section counts as trivially validated
+        if failed:
+            return "failed"
+        return "validated" if validated == total else "pending"
+
+    result["section_status"] = {
+        "added": section_status(a_total, a_val, a_fail),
+        "updated": section_status(u_total, u_val, u_fail),
+        "deleted": section_status(d_total, d_val, d_fail),
     }
-    result["query_fully_validated"] = all(result["section_validated"].values())
-    result["query_diff_item_count"] = len(added_df) + len(deleted_df) + len(updated_flags)
-    result["query_validated_item_count"] = (
-        int(added_df["_manual_validated"].sum()) + int(deleted_df["_manual_validated"].sum()) + sum(updated_flags)
+    result["query_diff_item_count"] = a_total + d_total + u_total
+    result["query_validated_item_count"] = a_val + d_val + u_val
+    result["query_failed_item_count"] = a_fail + d_fail + u_fail
+    result["query_fully_validated"] = (
+        result["query_diff_item_count"] == 0
+        or result["query_validated_item_count"] == result["query_diff_item_count"]
     )
+    result["query_has_failures"] = result["query_failed_item_count"] > 0
 
 
 # --------------------------------------------------------------------------
@@ -746,7 +772,8 @@ def discover_query_files(queries_dir: Path, single_file: str | None) -> list[Pat
 def process_query_file(path: Path, prod_conn_str: str, ppe_conn_str: str, key_columns: list[str] | None = None,
                         expectations: list[dict] | None = None, changed_rows_df: pd.DataFrame | None = None,
                         changed_rows_map: dict[str, str] | None = None, changed_rows_reason_column: str | None = None,
-                        changed_rows_tracker: set | None = None, validated_ids: set[str] | None = None) -> dict:
+                        changed_rows_tracker: set | None = None,
+                        manual_review: dict[str, set[str]] | None = None) -> dict:
     name = path.stem
     sql_text = path.read_text(encoding="utf-8")
     entry = {"name": name, "file": str(path), "sql": sql_text, "key_columns": key_columns}
@@ -776,7 +803,7 @@ def process_query_file(path: Path, prod_conn_str: str, ppe_conn_str: str, key_co
     apply_changed_rows_validation(entry, changed_rows_df, changed_rows_map, changed_rows_reason_column, changed_rows_tracker)
     apply_expectations(entry, expectations)
     _finalize_validation(entry)
-    apply_manual_validation(entry, name, validated_ids)
+    apply_manual_validation(entry, name, manual_review)
     return entry
 
 
@@ -813,45 +840,63 @@ def generate_excel_report(results: list[dict], output_path: Path, prod_label: st
     unexpected_cell_fill = PatternFill(start_color="FFC7CE", end_color="FFC7CE", fill_type="solid")  # needs review
     validated_fill = PatternFill(start_color="C6EFCE", end_color="C6EFCE", fill_type="solid")  # Reviewed rollup: all done
     pending_fill = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")  # Reviewed rollup: not yet
+    failed_fill = PatternFill(start_color="FFC7CE", end_color="FFC7CE", fill_type="solid")  # Reviewed rollup: has failure(s)
     old_font = InlineFont(strike=True, color="B30000")
     new_font = InlineFont(b=True, color="1A7A1A")
 
     # ---- Manual-validation dropdown / live-rollup plumbing -----------------
     # Every Added/Updated/Deleted data row gets a "Validated?" dropdown cell
-    # (Pending/Validated) appended after its normal columns. As each table is
-    # written we record (column_index, first_row, last_row) for its block of
-    # dropdown cells; those ranges feed COUNTIF-based formulas for the
-    # section title, the query's "Reviewed" summary cell, and the sheet-wide
-    # banner -- all of which recompute live in Excel as dropdowns are edited,
-    # no macro needed.
+    # (Pending/Validated/Failed) appended after its normal columns. As each
+    # table is written we record (column_index, first_row, last_row) for its
+    # block of dropdown cells; those ranges feed COUNTIF-based formulas for
+    # the section title, the query's "Reviewed" summary cell, and the
+    # sheet-wide banner -- all of which recompute live in Excel as dropdowns
+    # are edited, no macro needed.
     dv_cells = []
 
     def countif_parts(ranges, value):
         return [f'COUNTIF({get_column_letter(c)}{a}:{get_column_letter(c)}{b},"{value}")' for c, a, b in ranges]
 
+    def sum_expr(parts):
+        return "(" + "+".join(parts) + ")" if parts else "0"
+
     def reviewed_cell_formula(ranges):
         if not ranges:
             return None
-        validated_expr = "(" + "+".join(countif_parts(ranges, "Validated")) + ")"
-        total_expr = "(" + "+".join(countif_parts(ranges, "Validated") + countif_parts(ranges, "Pending")) + ")"
-        return f'={validated_expr}&" / "&{total_expr}'
+        validated_expr = sum_expr(countif_parts(ranges, "Validated"))
+        failed_expr = sum_expr(countif_parts(ranges, "Failed"))
+        total_expr = sum_expr(countif_parts(ranges, "Validated") + countif_parts(ranges, "Pending")
+                               + countif_parts(ranges, "Failed"))
+        return (f'=IF({failed_expr}>0,{validated_expr}&" / "&{total_expr}&" ("&{failed_expr}&" failed)",'
+                f'{validated_expr}&" / "&{total_expr})')
 
     def all_validated_cf_formula(ranges):
         if not ranges:
             return "TRUE"
-        validated_expr = "(" + "+".join(countif_parts(ranges, "Validated")) + ")"
-        total_expr = "(" + "+".join(countif_parts(ranges, "Validated") + countif_parts(ranges, "Pending")) + ")"
+        validated_expr = sum_expr(countif_parts(ranges, "Validated"))
+        total_expr = sum_expr(countif_parts(ranges, "Validated") + countif_parts(ranges, "Pending")
+                               + countif_parts(ranges, "Failed"))
         return f'AND({total_expr}>0,{validated_expr}={total_expr})'
+
+    def has_failures_cf_formula(ranges):
+        if not ranges:
+            return "FALSE"
+        return f'{sum_expr(countif_parts(ranges, "Failed"))}>0'
 
     def overall_banner_formula(ranges):
         if not ranges:
             return '="Manual validation: no differences found -- nothing to validate."'
-        validated_expr = "(" + "+".join(countif_parts(ranges, "Validated")) + ")"
-        total_expr = "(" + "+".join(countif_parts(ranges, "Validated") + countif_parts(ranges, "Pending")) + ")"
+        validated_expr = sum_expr(countif_parts(ranges, "Validated"))
+        failed_expr = sum_expr(countif_parts(ranges, "Failed"))
+        total_expr = sum_expr(countif_parts(ranges, "Validated") + countif_parts(ranges, "Pending")
+                               + countif_parts(ranges, "Failed"))
         return (
             f'=IF({total_expr}=0,"Manual validation: no differences found -- nothing to validate.",'
+            f'IF({failed_expr}>0,{failed_expr}&" item(s) failed validation -- "&{validated_expr}&" / "&{total_expr}'
+            f'&" validated.",'
             f'IF({validated_expr}={total_expr},"Manual validation: all "&{total_expr}&" difference(s) validated.",'
-            f'{validated_expr}&" / "&{total_expr}&" difference(s) validated -- "&({total_expr}-{validated_expr})&" pending review."))'
+            f'{validated_expr}&" / "&{total_expr}&" difference(s) validated -- "&({total_expr}-{validated_expr})'
+            f'&" pending review.")))'
         )
 
     def diff_rich_text(prod_val, ppe_val):
@@ -881,7 +926,7 @@ def generate_excel_report(results: list[dict], output_path: Path, prod_label: st
     ws.append([f"Generated: {dt.datetime.now().isoformat(timespec='seconds')}   |   "
                f"Added = in {ppe_label}, not {prod_label}.  Updated = value changed (struck-through old → new).  "
                f"Deleted = in {prod_label}, not {ppe_label}.   Click the +/- in the row gutter to expand a query.   "
-               "Set each row's Validated? dropdown to Validated once you've manually reviewed it."])
+               "Set each row's Validated? dropdown to Validated once confirmed correct, or Failed if it's wrong."])
     ws.append([])
 
     summary_headers = ["Query", "Status", "Mode", "Key Columns", f"{prod_label} Rows", f"{ppe_label} Rows",
@@ -897,7 +942,7 @@ def generate_excel_report(results: list[dict], output_path: Path, prod_label: st
             ws.append(["(none)"])
             set_outline(ws.max_row, level)
             return None
-        display_cols = [c for c in df.columns if c != "_manual_validated"]
+        display_cols = [c for c in df.columns if c != "_manual_status"]
         validated_col = len(display_cols) + 1 if editable else None
         df_display = df[display_cols]
         data_start = None
@@ -916,15 +961,16 @@ def generate_excel_report(results: list[dict], output_path: Path, prod_label: st
         data_end = ws.max_row
         if not editable:
             return None
+        status_fill = {"validated": validated_fill, "failed": failed_fill, "pending": pending_fill}
         for offset, (_, src_row) in enumerate(df.iterrows()):
             vcell = ws.cell(row=data_start + offset, column=validated_col)
-            is_validated = bool(src_row.get("_manual_validated"))
-            vcell.value = "Validated" if is_validated else "Pending"
-            vcell.fill = validated_fill if is_validated else pending_fill
+            status = src_row.get("_manual_status", "pending")
+            vcell.value = status.capitalize()
+            vcell.fill = status_fill.get(status, pending_fill)
             dv_cells.append(vcell)
         return (validated_col, data_start, data_end)
 
-    def write_updated_table(updated_rows, key_columns, non_key_cols, level, manual_validated=None, editable=False):
+    def write_updated_table(updated_rows, key_columns, non_key_cols, level, manual_status=None, editable=False):
         if not updated_rows:
             ws.append(["(none)"])
             set_outline(ws.max_row, level)
@@ -962,9 +1008,10 @@ def generate_excel_report(results: list[dict], output_path: Path, prod_label: st
                     c.value = _fmt_value(info["prod"])
             if editable:
                 vcell = ws.cell(row=r, column=validated_col)
-                is_validated = bool(manual_validated and idx < len(manual_validated) and manual_validated[idx])
-                vcell.value = "Validated" if is_validated else "Pending"
-                vcell.fill = validated_fill if is_validated else pending_fill
+                status = manual_status[idx] if manual_status and idx < len(manual_status) else "pending"
+                status_fill = {"validated": validated_fill, "failed": failed_fill, "pending": pending_fill}
+                vcell.value = status.capitalize()
+                vcell.fill = status_fill.get(status, pending_fill)
                 dv_cells.append(vcell)
         data_end = ws.max_row
         if editable:
@@ -1023,18 +1070,23 @@ def generate_excel_report(results: list[dict], output_path: Path, prod_label: st
             query_ranges.append(added_range)
             ws.conditional_formatting.add(
                 f"A{added_title_row}", FormulaRule(formula=[all_validated_cf_formula([added_range])], fill=validated_fill))
+            ws.conditional_formatting.add(
+                f"A{added_title_row}", FormulaRule(formula=[has_failures_cf_formula([added_range])], fill=failed_fill))
 
         updated_title_row = write_subsection_title(
             f"Updated ({r['updated_count']})"
             + ("" if r["mode"] == "keyed" else " -- N/A (no key; changes appear as Added+Deleted pairs)"), 1)
         if r["mode"] == "keyed":
             updated_range = write_updated_table(r["updated_rows"], r["key_columns"], r["non_key_columns"], 2,
-                                                 manual_validated=r.get("updated_manual_validated"), editable=True)
+                                                 manual_status=r.get("updated_manual_status"), editable=True)
             if updated_range:
                 query_ranges.append(updated_range)
                 ws.conditional_formatting.add(
                     f"A{updated_title_row}",
                     FormulaRule(formula=[all_validated_cf_formula([updated_range])], fill=validated_fill))
+                ws.conditional_formatting.add(
+                    f"A{updated_title_row}",
+                    FormulaRule(formula=[has_failures_cf_formula([updated_range])], fill=failed_fill))
         else:
             ws.append(["(none)"])
             set_outline(ws.max_row, 2)
@@ -1045,6 +1097,8 @@ def generate_excel_report(results: list[dict], output_path: Path, prod_label: st
             query_ranges.append(deleted_range)
             ws.conditional_formatting.add(
                 f"A{deleted_title_row}", FormulaRule(formula=[all_validated_cf_formula([deleted_range])], fill=validated_fill))
+            ws.conditional_formatting.add(
+                f"A{deleted_title_row}", FormulaRule(formula=[has_failures_cf_formula([deleted_range])], fill=failed_fill))
 
         if r["mode"] == "keyed" and not r["duplicate_keys"].empty:
             write_subsection_title("Non-unique keys (row counts per side; extra rows folded into Added/Deleted above)", 1)
@@ -1068,6 +1122,9 @@ def generate_excel_report(results: list[dict], output_path: Path, prod_label: st
             ws.conditional_formatting.add(
                 f"{get_column_letter(reviewed_col_idx)}{summary_row}",
                 FormulaRule(formula=[all_validated_cf_formula(query_ranges)], fill=validated_fill))
+            ws.conditional_formatting.add(
+                f"{get_column_letter(reviewed_col_idx)}{summary_row}",
+                FormulaRule(formula=[has_failures_cf_formula(query_ranges)], fill=failed_fill))
         else:
             rc.value = "0 / 0"
         all_query_ranges.extend(query_ranges)
@@ -1078,10 +1135,12 @@ def generate_excel_report(results: list[dict], output_path: Path, prod_label: st
     banner_cell.value = overall_banner_formula(all_query_ranges)
     ws.conditional_formatting.add(
         f"A{banner_row}", FormulaRule(formula=[all_validated_cf_formula(all_query_ranges)], fill=validated_fill))
+    ws.conditional_formatting.add(
+        f"A{banner_row}", FormulaRule(formula=[has_failures_cf_formula(all_query_ranges)], fill=failed_fill))
 
     if dv_cells:
-        dv = DataValidation(type="list", formula1='"Pending,Validated"', allow_blank=False)
-        dv.error = "Choose Pending or Validated from the dropdown."
+        dv = DataValidation(type="list", formula1='"Pending,Validated,Failed"', allow_blank=False)
+        dv.error = "Choose Pending, Validated, or Failed from the dropdown."
         dv.errorTitle = "Invalid entry"
         ws.add_data_validation(dv)
         for cell in dv_cells:
@@ -1114,13 +1173,52 @@ def _html_fmt(v) -> str:
     return html.escape(str(v))
 
 
-def _updated_table_html(updated_rows, key_columns, non_key_cols, manual_validated=None,
-                         query_name=None, id_columns=None) -> str:
+def _bulk_toolbar_html(container_id: str | None, extra_class: str = "", label: str = "Bulk:") -> str:
+    """Select-all/clear plus Validate/Fail/Reset buttons that act on whichever rows' Select checkbox is
+    currently checked within `container_id` (the whole document if None) -- the alternative to clicking each of
+    potentially hundreds of rows' Reviewed dropdown individually. Unlike an implicit "pending-only" rule, this
+    always acts on exactly what's checked, so Validate then Fail then Reset can be applied to the same selection
+    in any order without needing to undo anything in between."""
+    scope_arg = f"'{container_id}'" if container_id else "null"
+    return (
+        f"<div class='bulk-toolbar {extra_class}'><span class='bulk-label'>{html.escape(label)}</span>"
+        f"<button type='button' onclick=\"bulkSelectAll({scope_arg}, true)\">Select all</button>"
+        f"<button type='button' onclick=\"bulkSelectAll({scope_arg}, false)\">Clear selection</button>"
+        "<span class='bulk-sep'>|</span>"
+        f"<button type='button' onclick=\"bulkSetSelected({scope_arg}, 'validated')\">Validate selected</button>"
+        f"<button type='button' onclick=\"bulkSetSelected({scope_arg}, 'failed')\">Fail selected</button>"
+        f"<button type='button' onclick=\"bulkSetSelected({scope_arg}, 'pending')\">Reset selected</button></div>"
+    )
+
+
+def _review_select_html(row_id: str, query_name: str, status: str, locked: bool) -> str:
+    """Tri-state Reviewed control for one diff row: Pending (not yet looked
+    at) / Validated (confirmed correct) / Failed (confirmed wrong) -- a
+    checkbox can't distinguish "not reviewed" from "reviewed and rejected",
+    which is exactly the distinction this needs to carry."""
+    status = status if status in ("pending", "validated", "failed") else "pending"
+    behavior = " disabled" if locked else " onchange='onValidateChange(this)'"
+    options = "".join(
+        f"<option value='{v}'{' selected' if v == status else ''}>{label}</option>"
+        for v, label in (("pending", "Pending"), ("validated", "Validated"), ("failed", "Failed"))
+    )
+    return (
+        f"<td class='validate-cell'><select class='validate-select select-{status}' "
+        f"data-id='{html.escape(row_id)}' data-query='{html.escape(query_name)}'{behavior}>{options}</select></td>"
+    )
+
+
+def _updated_table_html(updated_rows, key_columns, non_key_cols, manual_status=None,
+                         query_name=None, id_columns=None, locked=False) -> str:
     if not updated_rows:
         return "<p>(none)</p>"
     interactive = query_name is not None and id_columns is not None
+    show_select = interactive and not locked
     display_cols = list(key_columns) + list(non_key_cols)
     parts = ["<table><tr>"]
+    if show_select:
+        parts.append("<th><input type='checkbox' class='select-all-check' onchange='toggleSelectAll(this)' "
+                      "title='Select all'></th>")
     if interactive:
         parts.append("<th>Reviewed</th>")
     parts += [f"<th>{html.escape(c)}</th>" for c in display_cols] + ["</tr>"]
@@ -1129,12 +1227,11 @@ def _updated_table_html(updated_rows, key_columns, non_key_cols, manual_validate
         if interactive:
             values = {c: rec[c]["prod"] for c in id_columns if c in rec}
             row_id = _diff_row_id(query_name, "updated", id_columns, values)
-            checked = " checked" if (manual_validated and idx < len(manual_validated) and manual_validated[idx]) else ""
-            parts.append(
-                f"<td class='validate-cell'><input type='checkbox' class='validate-check' "
-                f"data-id='{html.escape(row_id)}' data-query='{html.escape(query_name)}'{checked} "
-                f"onchange='onValidateChange(this)'></td>"
-            )
+            status = manual_status[idx] if manual_status and idx < len(manual_status) else "pending"
+            if show_select:
+                parts.append(f"<td class='select-cell'><input type='checkbox' class='row-select' "
+                              f"data-id='{html.escape(row_id)}'></td>")
+            parts.append(_review_select_html(row_id, query_name, status, locked))
         for col in display_cols:
             info = rec[col]
             if info["changed"]:
@@ -1161,16 +1258,20 @@ def _updated_table_html(updated_rows, key_columns, non_key_cols, manual_validate
 
 
 def _plain_table_html(df: pd.DataFrame, query_name: str | None = None, section: str | None = None,
-                       id_columns: list[str] | None = None) -> str:
+                       id_columns: list[str] | None = None, locked: bool = False) -> str:
     """Like df.to_html(), but renders a _validation column as a colored
     badge instead of plain text, and -- when query_name/section/id_columns
-    are given -- an interactive "Reviewed" checkbox column for manual
-    sign-off (pre-checked from the row's _manual_validated flag)."""
+    are given -- an interactive "Reviewed" Pending/Validated/Failed dropdown
+    for manual sign-off (pre-set from the row's _manual_status)."""
     if df is None or df.empty:
         return "<p>(none)</p>"
     interactive = query_name is not None and section is not None and id_columns is not None
-    cols = [c for c in df.columns if c != "_manual_validated"]
+    show_select = interactive and not locked
+    cols = [c for c in df.columns if c != "_manual_status"]
     parts = ["<table><tr>"]
+    if show_select:
+        parts.append("<th><input type='checkbox' class='select-all-check' onchange='toggleSelectAll(this)' "
+                      "title='Select all'></th>")
     if interactive:
         parts.append("<th>Reviewed</th>")
     parts += [f"<th>{html.escape(str(c))}</th>" for c in cols] + ["</tr>"]
@@ -1178,12 +1279,11 @@ def _plain_table_html(df: pd.DataFrame, query_name: str | None = None, section: 
         parts.append("<tr>")
         if interactive:
             row_id = _diff_row_id(query_name, section, id_columns, row.to_dict())
-            checked = " checked" if bool(row.get("_manual_validated")) else ""
-            parts.append(
-                f"<td class='validate-cell'><input type='checkbox' class='validate-check' "
-                f"data-id='{html.escape(row_id)}' data-query='{html.escape(query_name)}'{checked} "
-                f"onchange='onValidateChange(this)'></td>"
-            )
+            status = row.get("_manual_status", "pending")
+            if show_select:
+                parts.append(f"<td class='select-cell'><input type='checkbox' class='row-select' "
+                              f"data-id='{html.escape(row_id)}'></td>")
+            parts.append(_review_select_html(row_id, query_name, status, locked))
         for c in cols:
             v = row[c]
             if c == "_validation":
@@ -1211,21 +1311,27 @@ def _missing_expectations_html(missing: list[dict]) -> str:
     return "".join(parts)
 
 
-def _overall_banner_text(validation_summary: dict | None) -> str:
-    """Server-rendered initial banner text (matches what the page's JS
-    recomputes on load from the checkbox state -- this is just the
-    pre-JS/no-JS fallback so the report isn't blank before scripts run)."""
+def _overall_banner(validation_summary: dict | None) -> tuple[str, str]:
+    """Server-rendered initial banner (text, css_class) (matches what the
+    page's JS recomputes on load from the Reviewed dropdowns' state -- this
+    is just the pre-JS/no-JS fallback so the report isn't blank before
+    scripts run). Returns (text, "banner-ok" | "banner-pending" | "banner-issue")."""
     if not validation_summary or not validation_summary.get("total_items"):
-        return "Overall status: no differences found -- nothing to validate."
+        return "Overall status: no differences found -- nothing to validate.", "banner-ok"
     total = validation_summary["total_items"]
     validated = validation_summary["validated_items"]
+    failed = validation_summary.get("failed_items", 0)
+    if failed:
+        return f"Overall status: {failed} item(s) failed validation -- {validated} / {total} validated.", "banner-issue"
     if validated == total:
-        return f"Overall status: all {total} difference(s) manually validated."
-    return f"Overall status: {validated} / {total} difference(s) validated -- {total - validated} still pending review."
+        return f"Overall status: all {total} difference(s) manually validated.", "banner-ok"
+    return (f"Overall status: {validated} / {total} difference(s) validated -- "
+            f"{total - validated} still pending review.", "banner-pending")
 
 
 def generate_html_report(results: list[dict], output_path: Path, prod_label: str, ppe_label: str,
-                          changed_rows_summary: dict | None = None, validation_summary: dict | None = None):
+                          changed_rows_summary: dict | None = None, validation_summary: dict | None = None,
+                          locked: bool = False):
     css = """
     <style>
         body { font-family: -apple-system, Segoe UI, Arial, sans-serif; margin: 24px; color: #1a1a1a; }
@@ -1246,13 +1352,22 @@ def generate_html_report(results: list[dict], output_path: Path, prod_label: str
         .row-MATCH { background: #eaf7ea; }
         .row-MISMATCH { background: #fdeaea; }
         .row-ERROR { background: #fff6df; }
-        .summary-row.query-validated td:nth-child(10) { background: #cfe9cf; }
+        .summary-row.query-validated td:nth-child(11) { background: #cfe9cf; }
+        .summary-row.query-has-failures td:nth-child(11) { background: #fbe0e0; }
+        .summary-row.has-diffs.query-validated td:nth-child(2) .status-text { text-decoration: line-through; opacity: .55; }
+        .summary-row.has-diffs.query-validated td:nth-child(2)::after { content: " \\2713 Validated"; color: #1a7a1a;
+                                                                          font-weight: 700; margin-left: 6px; }
+        .summary-row.query-has-failures td:nth-child(2)::after { content: " \\26A0 Failed item(s)"; color: #b30000;
+                                                                    font-weight: 700; margin-left: 6px; }
+        .locked-note { color: #555; font-size: 13px; font-style: italic; }
         .detail-block { margin: 4px 0 28px 0; padding: 4px 18px 14px 18px; border: 1px solid #ddd;
                          border-left: 4px solid #305496; border-radius: 4px; background: #fafafa; }
         details { margin: 8px 0; }
         details > summary { cursor: pointer; font-weight: 600; padding: 4px 0; }
         details > summary.section-ok { color: #1a7a1a; }
         details > summary.section-ok::after { content: " \\2713 validated"; font-weight: 600; }
+        details > summary.section-failed { color: #b30000; }
+        details > summary.section-failed::after { content: " \\2717 has failed item(s)"; font-weight: 600; }
         .changed-cell { background: #FFF6D8; }
         .changed-cell-expected { background: #d9ead3; }
         .changed-cell-unexpected { background: #fbe0e0; }
@@ -1268,14 +1383,27 @@ def generate_html_report(results: list[dict], output_path: Path, prod_label: str
         .validation-issue { color: #b30000; font-weight: 600; }
         .validation-none { color: #888; }
         .validate-cell { text-align: center; }
-        .validate-check { width: 16px; height: 16px; cursor: pointer; }
+        .validate-select { font-size: 12px; padding: 2px 4px; border-radius: 4px; border: 1px solid #bbb;
+                            cursor: pointer; }
+        .validate-select.select-pending { background: #fff2cc; }
+        .validate-select.select-validated { background: #d9ead3; }
+        .validate-select.select-failed { background: #fbe0e0; }
         .banner { padding: 10px 16px; border-radius: 6px; font-weight: 700; font-size: 14px; margin: 10px 0 18px 0; }
         .banner-ok { background: #d9ead3; color: #1a7a1a; border: 1px solid #a9d5a9; }
         .banner-pending { background: #fff2cc; color: #8a6d00; border: 1px solid #e6cf7a; }
+        .banner-issue { background: #fbe0e0; color: #b30000; border: 1px solid #eab3b3; }
         .toolbar { margin: 4px 0 14px 0; }
         .toolbar button { background: #305496; color: white; border: none; padding: 7px 14px; margin-right: 8px;
                             border-radius: 4px; font-size: 13px; cursor: pointer; }
         .toolbar button:hover { background: #24406f; }
+        .bulk-toolbar { margin: 4px 0 10px 0; }
+        .bulk-toolbar .bulk-label { font-size: 12px; color: #555; margin-right: 8px; }
+        .bulk-toolbar .bulk-sep { color: #ccc; margin: 0 6px; }
+        .bulk-toolbar button { background: #fff; color: #305496; border: 1px solid #305496; padding: 4px 10px;
+                                 margin-right: 6px; border-radius: 4px; font-size: 12px; cursor: pointer; }
+        .bulk-toolbar button:hover { background: #eef2fa; }
+        .bulk-toolbar-query { padding: 8px 10px; background: #eef2fa; border-radius: 4px; }
+        .select-cell { text-align: center; }
         #reviewed-col { white-space: nowrap; }
     </style>
     """
@@ -1293,30 +1421,65 @@ def generate_html_report(results: list[dict], output_path: Path, prod_label: str
     }
 
     function computeRollups() {
-        var totalItems = 0, totalValidated = 0;
+        var totalItems = 0, totalValidated = 0, totalFailed = 0;
         document.querySelectorAll('.detail-block').forEach(function(block) {
             var idx = block.getAttribute('data-index');
-            var checks = block.querySelectorAll('.validate-check');
-            var qTotal = checks.length, qValidated = 0;
-            checks.forEach(function(cb) { if (cb.checked) qValidated++; });
+            var selects = block.querySelectorAll('.validate-select');
+            var qTotal = selects.length, qValidated = 0, qFailed = 0;
+            selects.forEach(function(s) {
+                if (s.value === 'validated') qValidated++;
+                else if (s.value === 'failed') qFailed++;
+            });
+            var qPending = qTotal - qValidated - qFailed;
             totalItems += qTotal;
             totalValidated += qValidated;
+            totalFailed += qFailed;
 
             block.querySelectorAll('.section-details').forEach(function(sec) {
-                var secChecks = sec.querySelectorAll('.validate-check');
-                var secAll = true;
-                secChecks.forEach(function(cb) { if (!cb.checked) secAll = false; });
+                var secSelects = sec.querySelectorAll('.validate-select');
+                var secAllValidated = secSelects.length > 0, secFailed = false;
+                secSelects.forEach(function(s) {
+                    if (s.value !== 'validated') secAllValidated = false;
+                    if (s.value === 'failed') secFailed = true;
+                });
                 var summary = sec.querySelector('summary');
-                if (summary) summary.classList.toggle('section-ok', secAll);
+                if (summary) {
+                    summary.classList.toggle('section-ok', secSelects.length === 0 || secAllValidated);
+                    summary.classList.toggle('section-failed', secFailed);
+                }
             });
 
             var fullyValidated = (qTotal === 0) || (qValidated === qTotal);
+            var hasFailures = qFailed > 0;
             var summaryRow = document.getElementById('summary-row-' + idx);
-            if (summaryRow) summaryRow.classList.toggle('query-validated', fullyValidated);
+            if (summaryRow) {
+                summaryRow.classList.toggle('query-validated', fullyValidated);
+                summaryRow.classList.toggle('query-has-failures', hasFailures);
+            }
             var reviewedCell = document.getElementById('reviewed-' + idx);
             if (reviewedCell) {
-                reviewedCell.textContent = qValidated + ' / ' + qTotal;
+                reviewedCell.textContent = qValidated + ' / ' + qTotal + (qFailed ? ' (' + qFailed + ' failed)' : '');
                 reviewedCell.classList.toggle('validation-ok', fullyValidated);
+                reviewedCell.classList.toggle('validation-issue', hasFailures);
+            }
+
+            // Validation column: only overwrite it when no automatic expectations/changed-rows check ran for
+            // this query -- that check is an independent signal from manual review and always wins otherwise.
+            var validationCell = document.getElementById('validation-' + idx);
+            if (validationCell && validationCell.getAttribute('data-auto-checked') === '0') {
+                if (qTotal > 0 && qPending === 0 && qFailed > 0) {
+                    validationCell.textContent = 'Check Complete — ' + qFailed + ' Failed';
+                    validationCell.className = 'validation-issue';
+                } else if (qTotal > 0 && qPending === 0) {
+                    validationCell.textContent = 'Check Complete';
+                    validationCell.className = 'validation-ok';
+                } else if (qFailed > 0) {
+                    validationCell.textContent = qFailed + ' Failed, ' + qPending + ' Pending';
+                    validationCell.className = 'validation-issue';
+                } else {
+                    validationCell.textContent = 'Not checked';
+                    validationCell.className = 'validation-none';
+                }
             }
         });
 
@@ -1325,6 +1488,10 @@ def generate_html_report(results: list[dict], output_path: Path, prod_label: str
             if (totalItems === 0) {
                 banner.textContent = 'Overall status: no differences found -- nothing to validate.';
                 banner.className = 'banner banner-ok';
+            } else if (totalFailed > 0) {
+                banner.textContent = 'Overall status: ' + totalFailed + ' item(s) failed validation -- ' +
+                    totalValidated + ' / ' + totalItems + ' validated.';
+                banner.className = 'banner banner-issue';
             } else if (totalValidated === totalItems) {
                 banner.textContent = 'Overall status: all ' + totalItems + ' difference(s) manually validated.';
                 banner.className = 'banner banner-ok';
@@ -1336,16 +1503,56 @@ def generate_html_report(results: list[dict], output_path: Path, prod_label: str
         }
     }
 
-    function onValidateChange(cb) {
+    function onValidateChange(select) {
+        select.classList.remove('select-pending', 'select-validated', 'select-failed');
+        select.classList.add('select-' + select.value);
         computeRollups();
     }
 
-    function exportValidation() {
-        var ids = [];
-        document.querySelectorAll('.validate-check').forEach(function(cb) {
-            if (cb.checked) ids.push(cb.getAttribute('data-id'));
+    function toggleSelectAll(headerCb) {
+        // The little checkbox in a single table's header row: selects/clears just that table.
+        var table = headerCb.closest('table');
+        if (!table) return;
+        table.querySelectorAll('.row-select').forEach(function(cb) { cb.checked = headerCb.checked; });
+    }
+
+    function bulkSelectAll(containerId, checked) {
+        var root = containerId ? document.getElementById(containerId) : document;
+        if (!root) return;
+        root.querySelectorAll('.row-select').forEach(function(cb) { cb.checked = checked; });
+        root.querySelectorAll('.select-all-check').forEach(function(h) { h.checked = checked; });
+    }
+
+    function bulkSetSelected(containerId, status) {
+        // Acts only on rows whose Select checkbox is checked -- never touches an unselected row's status, so
+        // Validate/Fail/Reset can be applied to the same selection in any order with no need to undo first.
+        var root = containerId ? document.getElementById(containerId) : document;
+        if (!root) return;
+        var changed = 0;
+        root.querySelectorAll('.row-select:checked').forEach(function(cb) {
+            var tr = cb.closest('tr');
+            var sel = tr && tr.querySelector('.validate-select');
+            if (!sel || sel.disabled) return;
+            sel.value = status;
+            sel.classList.remove('select-pending', 'select-validated', 'select-failed');
+            sel.classList.add('select-' + status);
+            changed++;
         });
-        var blob = new Blob([JSON.stringify({validated_ids: ids}, null, 2)], {type: 'application/json'});
+        if (changed) {
+            computeRollups();
+        } else {
+            alert('No rows selected in this scope -- check the row(s) you want to update first (or use "Select all").');
+        }
+    }
+
+    function exportValidation() {
+        var validated = [], failed = [];
+        document.querySelectorAll('.validate-select').forEach(function(s) {
+            if (s.value === 'validated') validated.push(s.getAttribute('data-id'));
+            else if (s.value === 'failed') failed.push(s.getAttribute('data-id'));
+        });
+        var blob = new Blob([JSON.stringify({validated_ids: validated, failed_ids: failed}, null, 2)],
+                             {type: 'application/json'});
         var a = document.createElement('a');
         a.href = URL.createObjectURL(blob);
         a.download = 'validated.json';
@@ -1362,9 +1569,14 @@ def generate_html_report(results: list[dict], output_path: Path, prod_label: str
         reader.onload = function(e) {
             try {
                 var data = JSON.parse(e.target.result);
-                var ids = new Set(data.validated_ids || []);
-                document.querySelectorAll('.validate-check').forEach(function(cb) {
-                    cb.checked = ids.has(cb.getAttribute('data-id'));
+                var validated = new Set(data.validated_ids || []);
+                var failed = new Set(data.failed_ids || []);
+                document.querySelectorAll('.validate-select').forEach(function(s) {
+                    var id = s.getAttribute('data-id');
+                    var status = failed.has(id) ? 'failed' : (validated.has(id) ? 'validated' : 'pending');
+                    s.value = status;
+                    s.classList.remove('select-pending', 'select-validated', 'select-failed');
+                    s.classList.add('select-' + status);
                 });
                 computeRollups();
             } catch (err) {
@@ -1379,22 +1591,36 @@ def generate_html_report(results: list[dict], output_path: Path, prod_label: str
     </script>
     """
 
+    banner_text, banner_cls = _overall_banner(validation_summary)
+    total_diff_items = validation_summary.get("total_items", 0) if validation_summary else 0
     html_parts = [
         "<html><head><meta charset='utf-8'>", css, js, "</head><body>",
         f"<h1>SQL Server {prod_label} vs {ppe_label} Comparison Report</h1>",
-        f"<div id='overall-banner' class='banner banner-pending'>{html.escape(_overall_banner_text(validation_summary))}</div>",
-        "<div class='toolbar'>"
-        "<button onclick='exportValidation()'>Save validation</button>"
-        "<button onclick=\"document.getElementById('importFile').click()\">Load validation</button>"
-        "<input type='file' id='importFile' accept='.json' style='display:none' onchange='importValidation(this)'>"
-        "</div>",
+        f"<div id='overall-banner' class='banner {banner_cls}'>{html.escape(banner_text)}</div>",
+        (
+            "<div class='toolbar'><span class='locked-note'>Read-only shareable copy -- validation is locked. "
+            f"Generated {dt.datetime.now().strftime('%Y-%m-%d %H:%M')}.</span></div>"
+            if locked else
+            "<div class='toolbar'>"
+            "<button onclick='exportValidation()'>Save validation</button>"
+            "<button onclick=\"document.getElementById('importFile').click()\">Load validation</button>"
+            "<input type='file' id='importFile' accept='.json' style='display:none' onchange='importValidation(this)'>"
+            "</div>"
+            + (_bulk_toolbar_html(None, label="Bulk (entire report):") if total_diff_items > 0 else "")
+        ),
         f"<p class='meta'>Generated: {dt.datetime.now().isoformat(timespec='seconds')}<br>"
         f"<strong>Added</strong> = in {ppe_label}, not in {prod_label}. "
         f"<strong>Updated</strong> = value changed (old value struck through → new value). "
         f"<strong>Deleted</strong> = in {prod_label}, not in {ppe_label}. "
-        "Click a row below to expand its details. Check <strong>Reviewed</strong> next to a row once you've "
-        "manually confirmed it -- sections, queries, and the banner above turn green as everything is checked off. "
-        "Use Save/Load validation to persist your progress across report re-runs.</p>",
+        + (
+            "This copy is locked for sharing -- each row's Reviewed status reflects the validation state at bake "
+            "time and can't be changed here.</p>"
+            if locked else
+            "Click a row below to expand its details. Set <strong>Reviewed</strong> next to a row to Validated "
+            "once you've manually confirmed it, or Failed if it's wrong -- sections, queries, and the banner "
+            "above turn green once every item is Validated (red if any is Failed). Use Save/Load validation to "
+            "persist your progress across report re-runs.</p>"
+        ),
     ]
 
     if changed_rows_summary:
@@ -1428,20 +1654,47 @@ def generate_html_report(results: list[dict], output_path: Path, prod_label: str
             )
             continue
         status = r["status"]
-        vstatus = r.get("validation_status", "Not checked")
-        vclass = ("validation-ok" if vstatus == "All validated"
-                  else "validation-none" if vstatus == "Not checked" else "validation-issue")
+        auto_checked = r.get("validation_checked", False)
         reviewed_n = r.get("query_validated_item_count", 0)
         reviewed_total = r.get("query_diff_item_count", 0)
-        row_cls = f"summary-row row-{status}" + (" query-validated" if r.get("query_fully_validated") else "")
+        failed_n = r.get("query_failed_item_count", 0)
+        pending_n = reviewed_total - reviewed_n - failed_n
+        if auto_checked:
+            # Automatic Expected/Unexpected classification (expectations.json / changed-rows table) ran for
+            # this query -- that's an independent signal from manual review, so its text always wins here.
+            vstatus = r.get("validation_status", "Not checked")
+            vclass = "validation-ok" if vstatus == "All validated" else "validation-issue"
+        elif reviewed_total > 0 and pending_n == 0 and failed_n > 0:
+            vstatus = f"Check Complete — {failed_n} Failed"
+            vclass = "validation-issue"
+        elif reviewed_total > 0 and pending_n == 0:
+            # No automatic check configured, but every diff item has been manually reviewed -- "Not checked"
+            # would wrongly read as "nobody looked at this", so say so explicitly instead.
+            vstatus = "Check Complete"
+            vclass = "validation-ok"
+        elif failed_n > 0:
+            vstatus = f"{failed_n} Failed, {pending_n} Pending"
+            vclass = "validation-issue"
+        else:
+            vstatus = "Not checked"
+            vclass = "validation-none"
+        row_cls = f"summary-row row-{status}"
+        if reviewed_total > 0:
+            row_cls += " has-diffs"
+        if r.get("query_fully_validated"):
+            row_cls += " query-validated"
+        if r.get("query_has_failures"):
+            row_cls += " query-has-failures"
+        reviewed_text = f"{reviewed_n} / {reviewed_total}" + (f" ({failed_n} failed)" if failed_n else "")
         html_parts.append(
             f"<tr id='summary-row-{i}' class='{row_cls}' onclick=\"toggleDetail('{detail_id}')\">"
-            f"<td>{html.escape(r['name'])}</td><td class='status-{status}'>{status}</td>"
+            f"<td>{html.escape(r['name'])}</td><td class='status-{status}'><span class='status-text'>{status}</span></td>"
             f"<td>{r['mode']}</td><td>{html.escape(', '.join(r.get('key_columns') or []) or '(none)')}</td>"
             f"<td>{r['prod_row_count']}</td><td>{r['ppe_row_count']}</td>"
             f"<td>{r['added_count']}</td><td>{r['updated_count']}</td><td>{r['deleted_count']}</td>"
-            f"<td class='{vclass}'>{html.escape(vstatus)}</td>"
-            f"<td id='reviewed-{i}'>{reviewed_n} / {reviewed_total}</td><td></td></tr>"
+            f"<td id='validation-{i}' class='{vclass}' data-auto-checked='{1 if auto_checked else 0}'>"
+            f"{html.escape(vstatus)}</td>"
+            f"<td id='reviewed-{i}'>{html.escape(reviewed_text)}</td><td></td></tr>"
         )
     html_parts.append("</table>")
 
@@ -1450,7 +1703,7 @@ def generate_html_report(results: list[dict], output_path: Path, prod_label: str
             continue
         detail_id = f"detail-{i}"
         id_columns = _local_columns_for_mapping(r)
-        sv = r.get("section_validated", {})
+        sv = r.get("section_status", {})
         html_parts.append(
             f"<div id='{detail_id}' class='detail-block' data-index='{i}' "
             f"data-query='{html.escape(r['name'])}' style='display:none'>"
@@ -1475,19 +1728,32 @@ def generate_html_report(results: list[dict], output_path: Path, prod_label: str
                                "— rows/cells below are tagged Expected (green) or Unexpected (red); "
                                "hover a changed cell for the reason.</p>")
 
-        added_cls = "section-details section-ok" if sv.get("added") else "section-details"
-        html_parts.append(f"<details id='details-{i}-added' class='{added_cls}' data-section='added'>"
+        if not locked and r.get("query_diff_item_count", 0) > 0:
+            html_parts.append(_bulk_toolbar_html(detail_id, "bulk-toolbar-query", "Bulk (this query):"))
+
+        def section_cls(name):
+            s = sv.get(name)
+            if s == "validated":
+                return "section-details section-ok"
+            if s == "failed":
+                return "section-details section-failed"
+            return "section-details"
+
+        html_parts.append(f"<details id='details-{i}-added' class='{section_cls('added')}' data-section='added'>"
                            f"<summary>Added ({r['added_count']}) "
                            f"— in {ppe_label}, not in {prod_label}</summary>")
-        html_parts.append(_plain_table_html(r["added_rows"], r["name"], "added", id_columns))
+        if not locked and r.get("added_count", 0) > 0:
+            html_parts.append(_bulk_toolbar_html(f"details-{i}-added", label="Bulk (this section):"))
+        html_parts.append(_plain_table_html(r["added_rows"], r["name"], "added", id_columns, locked))
         html_parts.append("</details>")
 
         if r["mode"] == "keyed":
-            updated_cls = "section-details section-ok" if sv.get("updated") else "section-details"
-            html_parts.append(f"<details id='details-{i}-updated' class='{updated_cls}' data-section='updated'>"
-                               f"<summary>Updated ({r['updated_count']})</summary>")
+            html_parts.append(f"<details id='details-{i}-updated' class='{section_cls('updated')}' "
+                               f"data-section='updated'><summary>Updated ({r['updated_count']})</summary>")
+            if not locked and r.get("updated_count", 0) > 0:
+                html_parts.append(_bulk_toolbar_html(f"details-{i}-updated", label="Bulk (this section):"))
             html_parts.append(_updated_table_html(r["updated_rows"], r["key_columns"], r["non_key_columns"],
-                                                   r.get("updated_manual_validated"), r["name"], id_columns))
+                                                   r.get("updated_manual_status"), r["name"], id_columns, locked))
             html_parts.append("</details>")
         else:
             html_parts.append(
@@ -1496,11 +1762,12 @@ def generate_html_report(results: list[dict], output_path: Path, prod_label: str
                 "from an add+delete pair. Add a key (keys.json or --key) for precise Updated diffs.</p></details>"
             )
 
-        deleted_cls = "section-details section-ok" if sv.get("deleted") else "section-details"
-        html_parts.append(f"<details id='details-{i}-deleted' class='{deleted_cls}' data-section='deleted'>"
-                           f"<summary>Deleted ({r['deleted_count']}) "
+        html_parts.append(f"<details id='details-{i}-deleted' class='{section_cls('deleted')}' "
+                           f"data-section='deleted'><summary>Deleted ({r['deleted_count']}) "
                            f"— in {prod_label}, not in {ppe_label}</summary>")
-        html_parts.append(_plain_table_html(r["deleted_rows"], r["name"], "deleted", id_columns))
+        if not locked and r.get("deleted_count", 0) > 0:
+            html_parts.append(_bulk_toolbar_html(f"details-{i}-deleted", label="Bulk (this section):"))
+        html_parts.append(_plain_table_html(r["deleted_rows"], r["name"], "deleted", id_columns, locked))
         html_parts.append("</details>")
 
         if r["mode"] == "keyed" and not r["duplicate_keys"].empty:
@@ -1567,9 +1834,15 @@ def main():
                               "are auto-matched.")
     parser.add_argument("--validated-file", default=None,
                          help="Path to a validated.json file (as exported by the HTML report's 'Save validation' "
-                              "button) listing diff rows a human has already manually reviewed and signed off on. "
-                              "Those rows are pre-marked green/checked in this run's reports. Default: "
-                              "validated.json if it exists.")
+                              "button) listing diff rows a human has already manually reviewed: {\"validated_ids\": "
+                              "[...], \"failed_ids\": [...]}. Those rows are pre-set to Validated/Failed in this "
+                              "run's reports; anything absent from both lists is Pending. Default: validated.json "
+                              "if it exists.")
+    parser.add_argument("--finalize", action="store_true",
+                         help="Also write a locked, read-only '_final.html' copy of the HTML report -- Reviewed "
+                              "dropdowns disabled and the Save/Load validation toolbar removed -- suitable for "
+                              "sharing outside the validation loop (e.g. with the rest of the org). Bakes in "
+                              "whatever validation state --validated-file (or validated.json) provides.")
     args = parser.parse_args()
 
     if args.key and not args.file:
@@ -1659,12 +1932,14 @@ def main():
         if not validated_path.exists():
             print(f"Validated-file not found: {validated_path}", file=sys.stderr)
             sys.exit(1)
-        validated_ids = load_validated(validated_path)
+        manual_review = load_validated(validated_path)
     else:
         default_validated_file = Path("validated.json")
-        validated_ids = load_validated(default_validated_file) if default_validated_file.exists() else set()
-    if validated_ids:
-        print(f"Loaded {len(validated_ids)} previously-validated item(s)")
+        manual_review = (load_validated(default_validated_file) if default_validated_file.exists()
+                          else {"validated": set(), "failed": set()})
+    if manual_review["validated"] or manual_review["failed"]:
+        print(f"Loaded {len(manual_review['validated'])} previously-validated and "
+              f"{len(manual_review['failed'])} previously-failed item(s)")
 
     queries_dir = Path(args.queries_dir)
     query_files = discover_query_files(queries_dir, args.file)
@@ -1687,7 +1962,7 @@ def main():
         try:
             entry = process_query_file(path, prod_conn_str, ppe_conn_str, key_columns, expectations,
                                         changed_rows_df, changed_rows_map, args.changed_rows_reason_column,
-                                        changed_rows_matched_tracker, validated_ids)
+                                        changed_rows_matched_tracker, manual_review)
         except Exception:
             entry = {"name": path.stem, "file": str(path), "status": "ERROR", "error": traceback.format_exc()}
         results.append(entry)
@@ -1710,13 +1985,16 @@ def main():
     ok_results = [r for r in results if r.get("status") != "ERROR"]
     total_diff_items = sum(r.get("query_diff_item_count", 0) for r in ok_results)
     total_validated_items = sum(r.get("query_validated_item_count", 0) for r in ok_results)
+    total_failed_items = sum(r.get("query_failed_item_count", 0) for r in ok_results)
     validation_summary = {
         "total_items": total_diff_items,
         "validated_items": total_validated_items,
+        "failed_items": total_failed_items,
         "fully_validated": total_diff_items > 0 and total_validated_items == total_diff_items,
     }
     if total_diff_items:
-        print(f"Manual validation: {total_validated_items} of {total_diff_items} diff item(s) validated")
+        print(f"Manual validation: {total_validated_items} of {total_diff_items} diff item(s) validated"
+              + (f", {total_failed_items} failed" if total_failed_items else ""))
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -1731,6 +2009,12 @@ def main():
         html_path = output_dir / f"comparison_report_{timestamp}.html"
         generate_html_report(results, html_path, prod_label, ppe_label, changed_rows_summary, validation_summary)
         print(f"HTML report: {html_path}")
+
+        if args.finalize:
+            final_path = output_dir / f"comparison_report_{timestamp}_final.html"
+            generate_html_report(results, final_path, prod_label, ppe_label, changed_rows_summary,
+                                  validation_summary, locked=True)
+            print(f"Final shareable report (read-only): {final_path}")
 
     mismatches = [r for r in results if r.get("status") == "MISMATCH"]
     errors = [r for r in results if r.get("status") == "ERROR"]
