@@ -1,0 +1,14 @@
+{
+  "sample_query": [
+    { "RegionId": 1 },
+    { "RegionId": 2 },
+    { "RegionId": 3 }
+  ],
+  "orders_by_day": [
+    { "Status": "Active", "MinAmount": 100 },
+    { "Status": "Cancelled", "MinAmount": 0 }
+  ],
+  "region_summary": [
+    { "RegionIds": [1, 2, 3] }
+  ]
+}

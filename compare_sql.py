@@ -57,6 +57,11 @@ Usage:
 
     # Custom queries directory / output directory / report format
     python compare_sql.py --config config.json --queries-dir my_queries --output-dir out --format excel
+
+    # Run a query with {{Placeholder}} tokens once per input set (see params.example.json) --
+    # each input set is run and reported as its own separate result
+    python compare_sql.py --config config.json --params-file params.json
+    python compare_sql.py --config config.json --file queries/orders_by_day.sql --param RegionId=1
 """
 
 from __future__ import annotations
@@ -65,6 +70,7 @@ import argparse
 import datetime as dt
 import html
 import json
+import re
 import sys
 import traceback
 from collections import Counter
@@ -386,6 +392,85 @@ def parse_changed_rows_map_arg(values: list[str] | None) -> dict[str, str] | Non
             local, remote = pair.split("=", 1)
             mapping[local.strip()] = remote.strip()
     return mapping or None
+
+
+# --------------------------------------------------------------------------
+# Query parameterization: a .sql file with {{Placeholder}} tokens can be run
+# once per input set from a params.json file, each producing its own
+# separate, separately-reported result -- for queries whose WHERE clause
+# needs to be exercised against several different values (region, date
+# range, customer tier, ...) in the same run.
+# --------------------------------------------------------------------------
+
+_PARAM_TOKEN_RE = re.compile(r"\{\{(\w+)\}\}")
+
+
+def _sql_literal(value) -> str:
+    """Render a Python value as a SQL literal for substitution into a query
+    template. Strings are single-quoted with internal quotes doubled; lists/
+    tuples become a comma-separated list of literals, for `IN ({{Ids}})`."""
+    if value is None:
+        return "NULL"
+    if isinstance(value, (list, tuple)):
+        return ", ".join(_sql_literal(v) for v in value)
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, (int, float)):
+        return str(value)
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def render_query(sql_text: str, params: dict) -> str:
+    """Substitute every {{Name}} token in `sql_text` with params["Name"]'s
+    SQL-literal form. Raises ValueError naming the missing key if a token in
+    the query has no matching entry in `params`."""
+    def repl(m: re.Match) -> str:
+        name = m.group(1)
+        if name not in params:
+            raise ValueError(f"Query references {{{{{name}}}}} but no value was provided for it in params.json")
+        return _sql_literal(params[name])
+    return _PARAM_TOKEN_RE.sub(repl, sql_text)
+
+
+def _param_label(params: dict) -> str:
+    """Short human-readable label for one parameter set, e.g. 'RegionId=5,
+    Status=Active' -- used in the report's query name and as part of its
+    manual-validation row-id namespace."""
+    return ", ".join(f"{k}={_fmt_value(v)}" for k, v in params.items())
+
+
+def load_params_config(path: Path) -> dict[str, list[dict]]:
+    """Load a params.json file mapping query name -> list of parameter sets
+    to run that query with, one result per set. A query not listed here (or
+    listed with an empty list) runs once, unsubstituted, as before."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    normalized: dict[str, list[dict]] = {}
+    for name, runs in raw.items():
+        if not isinstance(runs, list):
+            raise ValueError(f"Params entry for '{name}' must be a list of parameter objects, got {type(runs).__name__}")
+        for run in runs:
+            if not isinstance(run, dict):
+                raise ValueError(f"Params entry for '{name}' must be a list of objects, got {run!r}")
+        normalized[name] = runs
+    return normalized
+
+
+def parse_param_arg(values: list[str] | None) -> dict[str, str] | None:
+    """Parse repeatable --param NAME=VALUE (each may itself be comma-separated,
+    e.g. --param 'RegionId=5,Status=Active') into a single {name: value} dict."""
+    if not values:
+        return None
+    params: dict[str, str] = {}
+    for v in values:
+        for pair in v.split(","):
+            pair = pair.strip()
+            if not pair:
+                continue
+            if "=" not in pair:
+                raise ValueError(f"Invalid --param entry '{pair}', expected NAME=VALUE")
+            name, val = pair.split("=", 1)
+            params[name.strip()] = val.strip()
+    return params or None
 
 
 # --------------------------------------------------------------------------
@@ -773,10 +858,21 @@ def process_query_file(path: Path, prod_conn_str: str, ppe_conn_str: str, key_co
                         expectations: list[dict] | None = None, changed_rows_df: pd.DataFrame | None = None,
                         changed_rows_map: dict[str, str] | None = None, changed_rows_reason_column: str | None = None,
                         changed_rows_tracker: set | None = None,
-                        manual_review: dict[str, set[str]] | None = None) -> dict:
-    name = path.stem
+                        manual_review: dict[str, set[str]] | None = None,
+                        params: dict | None = None, display_name: str | None = None) -> dict:
+    name = display_name or path.stem
     sql_text = path.read_text(encoding="utf-8")
-    entry = {"name": name, "file": str(path), "sql": sql_text, "key_columns": key_columns}
+    entry = {"name": name, "file": str(path), "key_columns": key_columns, "params": params}
+
+    if params:
+        try:
+            sql_text = render_query(sql_text, params)
+        except ValueError as e:
+            entry["status"] = "ERROR"
+            entry["error"] = str(e)
+            entry["sql"] = sql_text
+            return entry
+    entry["sql"] = sql_text
 
     try:
         df_prod = run_query(prod_conn_str, sql_text)
@@ -1719,10 +1815,13 @@ def generate_html_report(results: list[dict], output_path: Path, prod_label: str
             f"{ppe_label} rows: {r['ppe_row_count']} &nbsp;|&nbsp; Mode: {r['mode']} &nbsp;|&nbsp; "
             f"Status: <span class='status-{r['status']}'>{r['status']}</span></p>"
         )
+        if r.get("params"):
+            html_parts.append(f"<p class='meta'>Parameters: <strong>{html.escape(_param_label(r['params']))}</strong></p>")
         if r.get("sql"):
             html_parts.append(
-                "<details class='sql-details'><summary>Query</summary>"
-                f"<pre class='sql-block'>{html.escape(r['sql'])}</pre></details>"
+                "<details class='sql-details'><summary>Query"
+                + (" (as run, with parameters substituted)" if r.get("params") else "")
+                + f"</summary><pre class='sql-block'>{html.escape(r['sql'])}</pre></details>"
             )
         if not r["schema_match"]:
             html_parts.append(
@@ -1853,6 +1952,17 @@ def main():
                               "dropdowns disabled and the Save/Load validation toolbar removed -- suitable for "
                               "sharing outside the validation loop (e.g. with the rest of the org). Bakes in "
                               "whatever validation state --validated-file (or validated.json) provides.")
+    parser.add_argument("--params-file", default=None,
+                         help="Path to a JSON file mapping query name -> list of parameter-set objects to "
+                              "substitute into that query's {{Placeholder}} tokens, e.g. "
+                              "{\"orders_by_day\": [{\"RegionId\": 1}, {\"RegionId\": 2}]}. Each set produces its "
+                              "own separately-run, separately-reported result. A query not listed runs once, "
+                              "unsubstituted. Default: params.json if it exists.")
+    parser.add_argument("--param", action="append", default=None,
+                         help="Parameter NAME=VALUE for this query's {{NAME}} placeholder(s), e.g. "
+                              "--param RegionId=5. May be repeated or comma-separated. Only valid together with "
+                              "--file; overrides any --params-file entries for this query, running it once with "
+                              "just these values instead of once per params.json entry.")
     args = parser.parse_args()
 
     if args.key and not args.file:
@@ -1861,6 +1971,9 @@ def main():
     if args.changed_rows_map and not args.file:
         parser.error("--changed-rows-map requires --file (it applies to one query); "
                      "use changed_rows_map entries in --keys-file for multiple queries at once.")
+    if args.param and not args.file:
+        parser.error("--param requires --file (params apply to one query); "
+                     "use --params-file to set parameter sets for multiple queries at once.")
 
     config_path = Path(args.config)
     if not config_path.exists():
@@ -1937,6 +2050,18 @@ def main():
 
     cli_changed_rows_map = parse_changed_rows_map_arg(args.changed_rows_map)
 
+    if args.params_file:
+        params_file_path = Path(args.params_file)
+        if not params_file_path.exists():
+            print(f"Params file not found: {params_file_path}", file=sys.stderr)
+            sys.exit(1)
+        params_config = load_params_config(params_file_path)
+    else:
+        default_params_file = Path("params.json")
+        params_config = load_params_config(default_params_file) if default_params_file.exists() else {}
+
+    cli_param_override = parse_param_arg(args.param)
+
     if args.validated_file:
         validated_path = Path(args.validated_file)
         if not validated_path.exists():
@@ -1965,18 +2090,26 @@ def main():
         key_columns = cli_key_columns if (args.file and cli_key_columns) else query_cfg.get("key")
         changed_rows_map = cli_changed_rows_map if (args.file and cli_changed_rows_map) else query_cfg.get("changed_rows_map")
         expectations = expectations_config.get(path.stem)
-        label = f" (key: {', '.join(key_columns)})" if key_columns else ""
-        label += f" (checking {len(expectations)} expectation(s))" if expectations else ""
-        label += " (checking changed-rows table)" if changed_rows_df is not None else ""
-        print(f"  - {path.name}{label}")
-        try:
-            entry = process_query_file(path, prod_conn_str, ppe_conn_str, key_columns, expectations,
-                                        changed_rows_df, changed_rows_map, args.changed_rows_reason_column,
-                                        changed_rows_matched_tracker, manual_review)
-        except Exception:
-            entry = {"name": path.stem, "file": str(path), "status": "ERROR", "error": traceback.format_exc()}
-        results.append(entry)
-        print(f"    -> {entry.get('status')}")
+
+        param_sets = [cli_param_override] if (args.file and cli_param_override) else params_config.get(path.stem)
+        if not param_sets:
+            param_sets = [None]  # unparameterized: single run, same as before
+
+        for params in param_sets:
+            display_name = f"{path.stem} [{_param_label(params)}]" if params else path.stem
+            label = f" (key: {', '.join(key_columns)})" if key_columns else ""
+            label += f" (checking {len(expectations)} expectation(s))" if expectations else ""
+            label += " (checking changed-rows table)" if changed_rows_df is not None else ""
+            label += f" (params: {_param_label(params)})" if params else ""
+            print(f"  - {display_name}{label}")
+            try:
+                entry = process_query_file(path, prod_conn_str, ppe_conn_str, key_columns, expectations,
+                                            changed_rows_df, changed_rows_map, args.changed_rows_reason_column,
+                                            changed_rows_matched_tracker, manual_review, params, display_name)
+            except Exception:
+                entry = {"name": display_name, "file": str(path), "status": "ERROR", "error": traceback.format_exc()}
+            results.append(entry)
+            print(f"    -> {entry.get('status')}")
 
     changed_rows_summary = None
     if changed_rows_df is not None:

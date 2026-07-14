@@ -66,6 +66,61 @@ Edit `config.json` with your real server names, ports, and database names:
 Drop `.sql` files into `queries/`. Each file is run as-is against both
 environments.
 
+## Parameterizing queries (optional, run one query for several inputs)
+
+If a query's `WHERE` clause needs to be exercised against several different
+values -- a region, a date range, a customer tier -- write it once with
+`{{Placeholder}}` tokens and list the input sets to run it with. Each input
+set runs as its own separate query and gets its own separate row and detail
+block in the report (e.g. `orders_by_day [RegionId=1]`,
+`orders_by_day [RegionId=2]`), so a mismatch in one input doesn't get
+averaged away or hidden by the others.
+
+```sql
+-- queries/orders_by_day.sql
+SELECT OrderId, CustomerId, Amount
+FROM Orders
+WHERE RegionId = {{RegionId}} AND Status = {{Status}}
+```
+
+**`params.json`** (or any file passed via `--params-file`) maps query name to
+a list of parameter-set objects:
+
+```json
+{
+  "orders_by_day": [
+    { "RegionId": 1, "Status": "Active" },
+    { "RegionId": 2, "Status": "Active" }
+  ]
+}
+```
+
+Copy `params.example.json` to `params.json` and edit it; it's picked up
+automatically if present. A query not listed (or listed with an empty list)
+runs once, unsubstituted, exactly as before -- parameterizing is entirely
+opt-in per query.
+
+Values are substituted as SQL literals: numbers unquoted, strings
+single-quoted (with any embedded `'` doubled automatically, so you don't
+need to escape it yourself), `null` becomes `NULL`, and a JSON array becomes
+a comma-separated list -- handy for `WHERE RegionId IN ({{RegionIds}})` with
+`"RegionIds": [1, 2, 3]`.
+
+For a one-off test of a single query via `--file`, without editing
+`params.json`:
+
+```bash
+python compare_sql.py --config config.json --file queries/orders_by_day.sql \
+    --param RegionId=1 --param Status=Active
+```
+
+`--param` requires `--file` and overrides whatever `params.json` says for
+that query, running it once with just the given values.
+
+The report's "Query" section (in each detail block) shows the exact SQL that
+ran, values already substituted in -- so you can always see precisely what
+was executed for that row.
+
 ## Specifying keys (optional, enables precise column-level diffs)
 
 If a query has a column (or combination of columns) that's effectively
@@ -295,6 +350,12 @@ python compare_sql.py --config config.json --keys-file keys.json
 
 # Custom queries dir / output dir / report format
 python compare_sql.py --config config.json --queries-dir my_queries --output-dir out --format excel
+
+# Run a query once per input set from params.json, each reported separately
+python compare_sql.py --config config.json --params-file params.json
+
+# Single-query test with one explicit parameter set
+python compare_sql.py --config config.json --file queries/orders_by_day.sql --param RegionId=1
 
 # Validate mismatches against a requirement's expected changes (manual JSON)
 python compare_sql.py --config config.json --expectations-file expectations.json
