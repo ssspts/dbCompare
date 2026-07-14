@@ -1360,6 +1360,11 @@ def generate_html_report(results: list[dict], output_path: Path, prod_label: str
         .summary-row.query-has-failures td:nth-child(2)::after { content: " \\26A0 Failed item(s)"; color: #b30000;
                                                                     font-weight: 700; margin-left: 6px; }
         .locked-note { color: #555; font-size: 13px; font-style: italic; }
+        .sql-details { margin: 8px 0 14px 0; }
+        .sql-details > summary { font-weight: 600; }
+        .sql-block { background: #1e1e1e; color: #d4d4d4; padding: 10px 14px; border-radius: 4px;
+                      font-family: Menlo, Consolas, monospace; font-size: 12px; overflow-x: auto;
+                      white-space: pre-wrap; word-break: break-word; }
         .detail-block { margin: 4px 0 28px 0; padding: 4px 18px 14px 18px; border: 1px solid #ddd;
                          border-left: 4px solid #305496; border-radius: 4px; background: #fafafa; }
         details { margin: 8px 0; }
@@ -1714,6 +1719,11 @@ def generate_html_report(results: list[dict], output_path: Path, prod_label: str
             f"{ppe_label} rows: {r['ppe_row_count']} &nbsp;|&nbsp; Mode: {r['mode']} &nbsp;|&nbsp; "
             f"Status: <span class='status-{r['status']}'>{r['status']}</span></p>"
         )
+        if r.get("sql"):
+            html_parts.append(
+                "<details class='sql-details'><summary>Query</summary>"
+                f"<pre class='sql-block'>{html.escape(r['sql'])}</pre></details>"
+            )
         if not r["schema_match"]:
             html_parts.append(
                 f"<p><strong>Schema mismatch.</strong> "
