@@ -1545,6 +1545,10 @@ def generate_html_report(results: list[dict], output_path: Path, prod_label: str
         .select-cell { text-align: center; }
         .reviewed-col { white-space: nowrap; }
         .category-heading { margin: 26px 0 6px 0; padding-bottom: 4px; border-bottom: 2px solid #305496; }
+        th.sortable-th { cursor: pointer; user-select: none; }
+        th.sortable-th:hover { background: #24406f; }
+        th.sortable-th.sorted-asc::after { content: " \\25B2"; font-size: 10px; }
+        th.sortable-th.sorted-desc::after { content: " \\25BC"; font-size: 10px; }
     </style>
     """
     js = """
@@ -1727,7 +1731,71 @@ def generate_html_report(results: list[dict], output_path: Path, prod_label: str
         input.value = '';
     }
 
-    window.addEventListener('DOMContentLoaded', computeRollups);
+    function sortTableBy(table, colIndex, header) {
+        var headerRow = (table.tHead && table.tHead.rows[0]) || table.rows[0];
+        var tbody = table.tBodies && table.tBodies[0];
+        var dataRows, parent;
+        if (tbody && tbody !== headerRow.parentNode) {
+            // Explicit <thead>/<tbody> (e.g. a pandas-rendered table) -- header and data live in separate parents.
+            dataRows = Array.prototype.slice.call(tbody.rows);
+            parent = tbody;
+        } else {
+            // No explicit <thead>: the header is just this table's first row, data rows follow it in the same
+            // (possibly browser-inserted implicit) <tbody> -- slice it off so it doesn't get sorted into the data.
+            dataRows = Array.prototype.slice.call(table.rows).slice(1);
+            parent = headerRow.parentNode;
+        }
+
+        var ascending = header.getAttribute('data-sort-dir') !== 'asc';
+        Array.prototype.forEach.call(headerRow.cells, function(th) {
+            th.removeAttribute('data-sort-dir');
+            th.classList.remove('sorted-asc', 'sorted-desc');
+        });
+        header.setAttribute('data-sort-dir', ascending ? 'asc' : 'desc');
+        header.classList.add(ascending ? 'sorted-asc' : 'sorted-desc');
+
+        function cellValue(row) {
+            var cell = row.cells[colIndex];
+            if (!cell) return '';
+            var control = cell.querySelector('select, input');
+            if (control) return control.tagName === 'SELECT' ? control.value : (control.checked ? '1' : '0');
+            return cell.textContent.trim();
+        }
+        dataRows.sort(function(a, b) {
+            var av = cellValue(a), bv = cellValue(b);
+            var an = parseFloat(av), bn = parseFloat(bv);
+            var cmp = (av !== '' && bv !== '' && !isNaN(an) && !isNaN(bn))
+                ? an - bn
+                : av.localeCompare(bv, undefined, {numeric: true, sensitivity: 'base'});
+            return ascending ? cmp : -cmp;
+        });
+        dataRows.forEach(function(row) { parent.appendChild(row); });
+    }
+
+    function initSortableTables() {
+        // Click any column header to sort that table by it (click again to reverse) -- every table in the
+        // report gets this: summary tables and each query's Added/Updated/Deleted tables. Sorting only
+        // reorders existing <tr> elements, so Select/Reviewed controls and their data stay fully intact and
+        // the bulk toolbars keep working exactly the same afterward, regardless of row order.
+        document.querySelectorAll('table').forEach(function(table) {
+            var headerRow = (table.tHead && table.tHead.rows[0]) || table.rows[0];
+            if (!headerRow) return;
+            Array.prototype.forEach.call(headerRow.cells, function(th, idx) {
+                if (th.tagName !== 'TH') return;
+                if (th.querySelector('input, select')) return;  // skip the Select-all checkbox header
+                th.classList.add('sortable-th');
+                th.addEventListener('click', function(e) {
+                    e.stopPropagation();
+                    sortTableBy(table, idx, th);
+                });
+            });
+        });
+    }
+
+    window.addEventListener('DOMContentLoaded', function() {
+        computeRollups();
+        initSortableTables();
+    });
     </script>
     """
 
